@@ -88,7 +88,14 @@ def resolve_model(reference: str, weights: bool = True) -> Path:
     # A progress bar is worth it for gigabytes of weights, not for a few JSON files.
     bars = {} if weights else {"tqdm_class": _silent_bar()}
     try:
-        return Path(snapshot_download(reference, allow_patterns=patterns, **bars))
+        directory = snapshot_download(
+            reference,
+            allow_patterns=patterns,
+            # Some repos ship the same weights twice.
+            ignore_patterns=["consolidated*", "original/*"],
+            **bars,
+        )
+        return Path(directory)
     except Exception as error:  # network, auth, unknown repo: all end the same way
         raise LoadError(f"cannot fetch {reference!r}: {error}") from error
 
@@ -126,7 +133,9 @@ def device_budget(device: torch.device, limit: int | None = None) -> int:
     cap = min(free, limit) if limit else free
     if limit:
         # Make the cap real; on Windows CUDA would otherwise spill into RAM unnoticed.
-        torch.cuda.set_per_process_memory_fraction(min(1.0, cap / total), device)
+        # The fraction covers the whole process, so add what it already holds.
+        held = torch.cuda.memory_reserved(device)
+        torch.cuda.set_per_process_memory_fraction(min(1.0, (cap + held) / total), device)
     return cap - min(DEVICE_RESERVE, cap // 8)
 
 

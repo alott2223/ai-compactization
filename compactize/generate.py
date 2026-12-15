@@ -144,6 +144,8 @@ def generate(
     if options.seed is not None:
         torch.manual_seed(options.seed)
 
+    if loaded.streamer:
+        loaded.streamer.reset()
     inputs = inputs.to(loaded.device)
     cuda = loaded.device.type == "cuda"
     if cuda:

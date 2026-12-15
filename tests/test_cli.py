@@ -131,3 +131,14 @@ def test_draft_on_a_model_that_is_not_streamed_gets_a_warning(llama_dir, capsys)
     main(["run", str(llama_dir), "hi", "--max-new-tokens", "4", "--draft", str(llama_dir), *CPU])
 
     assert "--draft only speeds up streamed models" in capsys.readouterr().err
+
+
+def test_chat_survives_a_message_that_is_too_long(llama_dir, monkeypatch, capsys):
+    typed = iter(["x" * 400, "hi", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(typed))
+
+    assert main(["chat", str(llama_dir), "--max-new-tokens", "4", *CPU]) == 0
+
+    err = capsys.readouterr().err
+    assert "--context" in err
+    assert "tok/s" in err  # the next message was answered

@@ -74,4 +74,5 @@ def describe(model) -> ModelShape:
     text = model.config.get_text_config()
     head_dim = getattr(text, "head_dim", None) or text.hidden_size // text.num_attention_heads
     kv_heads = getattr(text, "num_key_value_heads", None) or text.num_attention_heads
-    return ModelShape(per_layer, fixed, len(layers) * 2 * kv_heads * head_dim)
+    kv_values = len(layers) * 2 * kv_heads * head_dim
+    return ModelShape(per_layer, fixed, kv_values, text.hidden_size)

@@ -122,3 +122,46 @@ def test_a_model_too_big_for_all_gpus_streams_on_the_first():
     chosen, spread = _placement([6 * 1024**2, 6 * 1024**2])
 
     assert not spread and chosen.streams
+
+
+def test_a_memory_cap_counts_what_the_process_already_holds(monkeypatch):
+    from compactize import loader
+
+    fractions = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (20 * 2**30, 24 * 2**30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 2 * 2**30)
+    monkeypatch.setattr(
+        torch.cuda, "set_per_process_memory_fraction", lambda f, device: fractions.append(f)
+    )
+
+    loader.device_budget(torch.device("cuda:0"), 10 * 2**30)
+
+    assert fractions == [12 / 24]
+
+
+def test_duplicate_weight_files_are_not_downloaded(monkeypatch, tmp_path):
+    import huggingface_hub
+
+    from compactize.loader import resolve_model
+
+    asked = {}
+
+    def fake(reference, **kwargs):
+        asked.update(kwargs)
+        return str(tmp_path)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake)
+
+    resolve_model("org/model")
+
+    assert "consolidated*" in asked["ignore_patterns"]
+
+
+def test_4bit_means_nf4_with_double_quantization():
+    from compactize.loader import quantization_config
+
+    config = quantization_config("4bit", torch.float16)
+
+    assert (config.load_in_4bit, config.bnb_4bit_quant_type) == (True, "nf4")
+    assert config.bnb_4bit_use_double_quant
+    assert config.bnb_4bit_compute_dtype == torch.float16

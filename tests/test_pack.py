@@ -78,3 +78,17 @@ def test_packed_precision_cannot_be_changed_at_load(llama_dir, tmp_path):
 def test_pack_command_reports_errors_in_one_line(llama_dir, tmp_path, capsys):
     assert main(["pack", str(llama_dir), str(tmp_path / "o"), "--device", "cpu"]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+@needs_gpu
+def test_a_failed_pack_leaves_nothing_behind(llama_dir, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("compactize.pack.AutoTokenizer.from_pretrained", fail)
+    output = tmp_path / "out"
+
+    with pytest.raises(KeyboardInterrupt):
+        pack(str(llama_dir), output)
+
+    assert not output.exists()

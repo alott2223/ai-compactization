@@ -97,7 +97,21 @@ def pack(
     model = build_skeleton(source, dtype)
     _, layers = find_layers(model)
 
+    existed = output.exists()
     output.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_packed(model, layers, source, output, device, dtype, quantization, status)
+        _write_manifest(output, quantization, dtype, reference)
+    except BaseException:  # including Ctrl+C: a partial model is only in the way
+        for path in output.iterdir():  # all ours: the directory was empty
+            path.unlink()
+        if not existed:
+            output.rmdir()
+        raise
+    return output
+
+
+def _write_packed(model, layers, source, output, device, dtype, quantization, status):
     writer = _ShardWriter(output)
 
     def save_layer(index, name, layer):
@@ -125,6 +139,8 @@ def pack(
         if (source / extra).is_file():
             shutil.copyfile(source / extra, output / extra)
 
+
+def _write_manifest(output, quantization, dtype, reference):
     # Written last: its presence means everything else is complete.
     manifest = {
         "format": FORMAT_VERSION,
@@ -133,4 +149,3 @@ def pack(
         "source": str(reference),
     }
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return output

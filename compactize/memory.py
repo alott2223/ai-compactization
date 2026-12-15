@@ -17,6 +17,9 @@ PRECISIONS = ("none", "8bit", "4bit")
 
 _UNITS = {"": 1, "k": 1024, "m": MIB, "g": GIB, "t": 1024**4}
 
+# Roughly how many activation tensors of one layer are alive at once in a forward pass.
+_ACTIVATIONS = 4
+
 # bitsandbytes NF4 keeps two small lookup tables and an offset beside every weight.
 _NF4_TABLE_BYTES = 16 * 4 + 256 * 4 + 4
 
@@ -75,6 +78,7 @@ class ModelShape:
     layers: tuple[ModuleShape, ...]
     fixed: ModuleShape  # embeddings, output head, final norm: always on the device
     kv_values_per_token: int  # keys plus values cached for one token, over all layers
+    hidden_size: int = 0  # width of the activations, for working memory
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,7 @@ class Plan:
     fixed_bytes: int
     kv_bytes: int
     prefetch: int = 1
+    workspace_bytes: int = 0  # activations while a prompt is processed
 
     @property
     def streams(self) -> bool:
@@ -102,7 +107,8 @@ class Plan:
     @property
     def device_bytes(self) -> int:
         resident = sum(self.layer_bytes[i] for i in self.resident)
-        return self.fixed_bytes + self.kv_bytes + resident + self.buffer_bytes
+        overhead = self.fixed_bytes + self.kv_bytes + self.workspace_bytes
+        return overhead + resident + self.buffer_bytes
 
     @property
     def host_bytes(self) -> int:
@@ -162,11 +168,13 @@ def plan(
     layer_bytes = tuple(layer.bytes(precision, dtype_bytes) for layer in shape.layers)
     fixed = shape.fixed.bytes(precision, dtype_bytes)
     cache = kv_bytes(shape, context, batch, dtype_bytes)
-    available = budget - fixed - cache
+    workspace = _ACTIVATIONS * batch * context * shape.hidden_size * dtype_bytes
+    available = budget - fixed - cache - workspace
     everything = tuple(range(len(layer_bytes)))
     too_big = (
-        f"does not fit: {precision} weights plus KV cache need "
-        f"{format_size(fixed + sum(layer_bytes) + cache)}, budget is {format_size(budget)}"
+        f"does not fit: {precision} weights, KV cache and activations need "
+        f"{format_size(fixed + sum(layer_bytes) + cache + workspace)}, "
+        f"budget is {format_size(budget)}"
     )
 
     if force_stream:
@@ -180,7 +188,7 @@ def plan(
     else:
         resident, streamed = place_layers(layer_bytes, available, prefetch)
 
-    return Plan(precision, layer_bytes, resident, streamed, fixed, cache, prefetch)
+    return Plan(precision, layer_bytes, resident, streamed, fixed, cache, prefetch, workspace)
 
 
 def auto_plan(

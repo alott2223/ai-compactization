@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import replace
 
 from . import __version__
 from .memory import GIB, PRECISIONS, PlanError, format_size, parse_size, plan
@@ -257,11 +258,20 @@ def _load_models(args, context, batch_size, status):
         status(f"draft model {args.draft}:")
         draft = load(
             args.draft,
-            LoadOptions(context=context, device=args.device, stream="never"),
+            LoadOptions(
+                context=context,
+                device=args.device,
+                stream="never",
+                max_gpu_memory=args.max_gpu_memory,
+            ),
             status,
         )
         status(f"main model {args.model}:")
-    loaded = load(args.model, _load_options(args, context, batch_size), status)
+    options = _load_options(args, context, batch_size)
+    if draft and options.max_gpu_memory:  # the cap covers both models
+        left = max(1, options.max_gpu_memory - draft.plan.device_bytes)
+        options = replace(options, max_gpu_memory=left)
+    loaded = load(args.model, options, status)
     status(f"loaded in {loaded.load_seconds:.1f} s")
     if draft and not loaded.plan.streams:
         status(
@@ -323,7 +333,7 @@ def _run(args):
 
 
 def _chat(args):
-    from .generate import encode_conversations, generate
+    from .generate import GenerationError, encode_conversations, generate
 
     status = _Status(args.quiet)
     _, limit = _tokenizer_and_limit(args.model)
@@ -362,6 +372,10 @@ def _chat(args):
         except KeyboardInterrupt:
             history.pop()
             _write("\n")
+            continue
+        except GenerationError as error:
+            history.pop()
+            print(f"error: {error}", file=sys.stderr)
             continue
         _write("\n")
         _report(result, status)

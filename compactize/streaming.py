@@ -51,10 +51,14 @@ class Streamer:
     def _after(self, position, module, args, output):
         self.blocks[position].release()
 
+    def reset(self) -> None:
+        """Drop every device copy. An interrupt skips the hooks that would."""
+        for block in self.blocks:
+            block.release()
+
     def remove(self) -> None:
         """Detach the hooks; the layers stay in host memory."""
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
-        for block in self.blocks:
-            block.release()
+        self.reset()

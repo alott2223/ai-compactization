@@ -122,3 +122,17 @@ def test_plan_can_force_streaming():
     chosen = plan(_shape(), 1 * GIB, "4bit", context=10, force_stream=True)
     assert chosen.resident == ()
     assert len(chosen.streamed) == 10
+
+
+def test_activations_grow_with_batch_and_prompt_length():
+    layer = ModuleShape(linear=((1_000_000, 1000),), other=1000)
+    shape = ModelShape((layer,) * 4, ModuleShape((), 1000), 100, hidden_size=1000)
+
+    small = plan(shape, 1 * GIB, "4bit", context=100)
+    large = plan(shape, 1 * GIB, "4bit", context=100, batch=8)
+
+    assert small.workspace_bytes == 4 * 1000 * 100 * 2
+    assert large.workspace_bytes == 8 * small.workspace_bytes
+    assert large.device_bytes - large.kv_bytes - large.workspace_bytes == (
+        small.device_bytes - small.kv_bytes - small.workspace_bytes
+    )

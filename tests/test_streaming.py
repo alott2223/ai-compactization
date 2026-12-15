@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torch import nn
 
@@ -105,3 +106,20 @@ def test_a_single_streamed_layer_works():
     assert torch.equal(model(x), expected)
     assert torch.equal(model(x), expected)
     assert streamer.peak_fetched == 1
+
+
+def test_reset_clears_layers_left_behind_by_an_interrupt():
+    model, x = Stack(), torch.randn(2, 8)
+    streamer = Streamer(model.layers, indices=[1, 2, 4], device="cpu")
+
+    def interrupt(module, args):
+        raise KeyboardInterrupt
+
+    handle = model.layers[2].register_forward_pre_hook(interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        model(x)
+    handle.remove()
+
+    streamer.reset()
+
+    assert not any(block.fetched for block in streamer.blocks)
