@@ -1,12 +1,31 @@
 # ai-compactization
 
-Run language models that are bigger than your GPU.
+Run large language models on one GPU: fast when they fit, and at all when they don't.
 
-`compactize` keeps as many layers on the GPU as fit and streams the rest in from
-system RAM, quantized, just before each one is used. It plans that split for you,
-and tells you what a model needs before you download it.
+`compactize` quantizes to 4-bit and, when the model fits, records the decode step and
+replays it. When it doesn't fit, it keeps as many layers on the GPU as it can and streams
+the rest from system RAM. It plans that split for you, and tells you what a model needs
+before you download it. A 72B model runs on a 24 GB RTX 4090 this way, slowly.
 
-<!-- headline -->
+## What speed to expect
+
+Measured on an RTX 4090 in 4-bit, while other programs were also using the GPU:
+
+| Model | Where it runs | Tokens per second | Without replay |
+| --- | --- | --- | --- |
+| Qwen3-4B | GPU | 61 | 26 |
+| 8B | GPU | 52 | 31 |
+| 9B | GPU | 54 | 50 |
+| 13B | GPU | 36 | 36 |
+| 32B | GPU | about 14 | |
+| Qwen2.5-72B | 46 of 80 layers streamed | 0.8 | |
+
+Qwen3-4B and Qwen2.5-72B are the real models. The other sizes are random weights in a
+real model's layout, which is enough to time it.
+
+**For 30 tokens per second or more, use a model that fits on the GPU: up to about 13B on a
+24 GB card.** Beyond what fits, no setting gets close: every token must copy the streamed
+layers over PCIe.
 
 ## Install
 
@@ -37,15 +56,29 @@ compactize chat Qwen/Qwen2.5-3B-Instruct
 
 ## How it decides
 
-With `--quantization auto` (the default), the first of these that fits wins:
+With `--quantization auto` (the default) a model is loaded in 4-bit NF4: all on the GPU if
+it fits, with some layers streamed from system RAM if it does not. 4-bit is also the
+fastest here:
 
-1. full precision, all on the GPU
-2. 8-bit, all on the GPU
-3. 4-bit NF4, all on the GPU
-4. 4-bit, with some layers streamed from system RAM
+| Same model | 4-bit | Full precision | 8-bit |
+| --- | --- | --- | --- |
+| Qwen3-4B, tokens per second | 68 | 40 | 7 |
 
+Full precision and 8-bit keep more quality, so ask for them when that matters more.
 Choose for yourself with `--quantization 4bit|8bit|none` and `--stream auto|always|never`.
-`--max-gpu-memory 12GB` caps GPU use, for when something else needs the card.
+`--max-gpu-memory 12GB` caps GPU use, for when something else needs the card. On Windows,
+2 GB is left free, because GPU memory that overflows is silently moved to RAM and crawls.
+
+## Replay
+
+One token of a model launches hundreds of small GPU operations, each with Python overhead
+in front of it. When a whole model is on one GPU, `compactize` records that step as a CUDA
+graph and replays it for every later token. transformers still does the sampling, stopping
+and streaming. The tests check the replayed scores against a full pass.
+
+It applies to one prompt at a time, and not to streamed or 8-bit models, sliding-window
+attention, or models whose step branches on data; those run the ordinary way. It helps
+most with small and mid-sized models. `--no-replay` turns it off.
 
 ## How streaming works
 
@@ -59,7 +92,8 @@ against plain transformers + bitsandbytes for 4-bit, 8-bit and unquantized weigh
 
 The price is speed. Every token has to move every streamed layer across PCIe, so the
 limit is roughly **copy speed ÷ streamed bytes**: at 24 GB/s, 12 GB of streamed layers
-allows about 2 tokens per second.
+allows about 2 tokens per second. Qwen2.5-72B streams 21 GB, loads in about two minutes
+and writes 0.8 tokens per second.
 
 ## Getting more speed from a streamed model
 
@@ -72,7 +106,7 @@ Each trip across the bus can produce more than one token:
 | `--prompt-lookup 3` | guesses from text already in the prompt | 12 → 13 tok/s; more for edits and summaries |
 
 `--draft` and `--prompt-lookup` handle one prompt at a time. A draft model *slows down*
-a model that already fits on the GPU. With quantized weights, assisted decoding can pick
+a model that already fits on the GPU, and turns replay off. With quantized weights, assisted decoding can pick
 a different word than plain decoding where two are nearly tied; streaming itself does not.
 
 ## Pack once, load fast

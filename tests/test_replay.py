@@ -62,7 +62,7 @@ def test_replayed_4bit_scores_match_a_full_pass(llama_dir):
     with torch.inference_mode():
         full = loaded.model(ids, use_cache=False).logits[0, prompt - 1 :]
         with replaying(loaded.model, ids.shape[1]) as replayer:
-            step = {"past_key_values": replayer.cache, "use_cache": True}
+            step = {replayer.cache_argument: replayer.cache, "use_cache": True}
             rows = [loaded.model(ids[:, :prompt], **step).logits[0, -1]]
             for index in range(prompt, ids.shape[1]):
                 rows.append(loaded.model(ids[:, index : index + 1], **step).logits[0, -1].clone())
