@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import torch
 from transformers import TextStreamer
 
+from .replay import replayable, replaying
+
 
 class GenerationError(Exception):
     """The request does not fit what the model was loaded for."""
@@ -24,6 +26,7 @@ class GenerationOptions:
     seed: int | None = None
     prompt_lookup: int = 0  # draft tokens by matching text already seen
     min_new_tokens: int | None = None  # for benchmarks that need a fixed length
+    replay: bool = True  # record the decode step and replay it where the model allows
 
 
 @dataclass
@@ -33,6 +36,7 @@ class Result:
     new_tokens: int
     first_token_seconds: float
     seconds: float
+    replayed: bool = False
 
     @property
     def tokens_per_second(self) -> float:
@@ -151,8 +155,29 @@ def generate(
     if cuda:
         torch.cuda.synchronize(loaded.device)
     started = time.perf_counter()
+    record = (
+        options.replay
+        and batch == 1
+        and not draft
+        and not options.prompt_lookup
+        and loaded.streamer is None
+        and replayable(loaded.model)
+    )
+    replayed = False
     with torch.inference_mode():
-        output = loaded.model.generate(**inputs, **arguments, streamer=streamer)
+        if record:
+            with replaying(loaded.model, needed) as replayer:
+                output = loaded.model.generate(
+                    **inputs,
+                    **arguments,
+                    streamer=streamer,
+                    past_key_values=replayer.cache,
+                    cache_implementation=None,
+                    disable_compile=True,
+                )
+            replayed = replayer.replays > 0
+        else:
+            output = loaded.model.generate(**inputs, **arguments, streamer=streamer)
     if cuda:
         torch.cuda.synchronize(loaded.device)
     seconds = time.perf_counter() - started
@@ -161,4 +186,4 @@ def generate(
     count = new.shape[1] if batch == 1 else int((new != tokenizer.pad_token_id).sum())
     first = streamer.first_token_at - started if streamer and streamer.first_token_at else seconds
     texts = tokenizer.batch_decode(new, skip_special_tokens=True)
-    return Result(texts, prompt_length, count, first, seconds)
+    return Result(texts, prompt_length, count, first, seconds, replayed)

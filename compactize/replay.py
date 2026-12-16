@@ -1,0 +1,140 @@
+"""Record one decode step as a CUDA graph, then replay it for every later token.
+
+One token of a decoder launches hundreds of small GPU operations, each with its own
+Python overhead, and for many models that overhead rather than the GPU sets the speed.
+A recording launches them all at once.
+
+`transformers` stays in charge of generation (sampling, stopping, streaming); only the
+model's forward for a single new token is swapped for the recording.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from contextlib import contextmanager
+
+import torch
+from transformers import StaticCache
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+
+def replayable(model) -> bool:
+    """Whether one decode step of `model` can be recorded and give the same result."""
+    text = model.config.get_text_config()
+    sliding = getattr(text, "sliding_window", None) and getattr(text, "use_sliding_window", True)
+    devices = {parameter.device.type for parameter in model.parameters()}
+    return (
+        getattr(model, "_can_compile_fullgraph", False)  # no data-dependent branches
+        and devices == {"cuda"}
+        and len({parameter.device for parameter in model.parameters()}) == 1
+        and not sliding  # the replayed attention mask sees the whole history
+        and all(kind == "full_attention" for kind in getattr(text, "layer_types", None) or ())
+        # bitsandbytes reads data back to the host in 8-bit, which a recording cannot.
+        and not any(type(module).__name__ == "Linear8bitLt" for module in model.modules())
+    )
+
+
+class Replayer:
+    """Stands in for a model's forward while one sequence is generated."""
+
+    def __init__(self, model, max_length: int):
+        embeddings = model.get_input_embeddings().weight
+        device, dtype = embeddings.device, embeddings.dtype
+        self.cache = StaticCache(config=model.config, max_cache_len=max_length)
+        self.replays = 0
+        self.forward = model.forward
+        parameters = inspect.signature(self.forward).parameters
+        self._cache_argument = "cache" if "cache" in parameters else "past_key_values"
+        self._token = torch.zeros((1, 1), dtype=torch.long, device=device)
+        self._position = torch.zeros(1, dtype=torch.long, device=device)  # next cache slot
+        self._mask = torch.full(
+            (1, 1, 1, max_length), torch.finfo(dtype).min, dtype=dtype, device=device
+        )
+        self._logits = None
+        self._graph = None
+        self._checked = False
+        self._failed = False
+
+    def __call__(self, *args, **kwargs):
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        cache = kwargs.get("past_key_values", kwargs.get("cache"))
+        single = input_ids is not None and input_ids.shape == (1, 1)
+        if self._failed or not single or cache is not self.cache:
+            return self.forward(*args, **kwargs)
+        if self._logits is None:  # the first step runs normally, so lazy setup is done
+            output = self.forward(*args, **kwargs)
+            self._logits = torch.empty_like(output.logits[:, -1:])
+            return output
+        self._token.copy_(input_ids)
+        if not self._checked:
+            if not self._check():
+                return self.forward(*args, **kwargs)
+        else:
+            if self._graph is None:
+                self._graph = self._record()
+            self._graph.replay()
+            self.replays += 1
+        return CausalLMOutputWithPast(logits=self._logits, past_key_values=self.cache)
+
+    def _check(self) -> bool:
+        """Take one real step while forbidding anything that waits for the GPU.
+
+        A recording cannot wait, and a failed recording leaves CUDA's random generator
+        unusable, so a model that does has to be found out before recording.
+        """
+        seen = int(self.cache.get_seq_length())
+        self._position.fill_(seen)
+        self._mask[..., :seen] = 0
+        mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            self._step()
+        except RuntimeError:
+            for layer in self.cache.layers:  # some may already hold the new token
+                layer.cumulative_length.fill_(seen)
+            self._failed = True
+            return False
+        finally:
+            torch.cuda.set_sync_debug_mode(mode)
+        self._checked = True
+        return True
+
+    def _record(self) -> torch.cuda.CUDAGraph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self._step()
+        return graph
+
+    def _step(self):
+        self._mask.index_fill_(3, self._position, 0.0)
+        output = self.forward(
+            input_ids=self._token,
+            attention_mask=self._mask,
+            position_ids=self._position[None],
+            use_cache=True,
+            logits_to_keep=1,
+            **{self._cache_argument: self.cache},
+        )
+        self._logits.copy_(output.logits)
+        self._position.add_(1)
+
+
+@contextmanager
+def replaying(model, max_length: int):
+    """While active, one-token steps of `model` that use the yielded cache are replayed."""
+    replayer = Replayer(model, max_length)
+    previous = model.__dict__.get("forward")
+
+    @functools.wraps(replayer.forward)  # `generate` inspects the signature
+    def forward(*args, **kwargs):
+        return replayer(*args, **kwargs)
+
+    model.forward = forward
+    try:
+        yield replayer
+    finally:
+        if previous is None:
+            del model.forward
+        else:
+            model.forward = previous

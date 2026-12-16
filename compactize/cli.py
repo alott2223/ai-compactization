@@ -90,6 +90,10 @@ def _add_generation_options(parser):
         help="guess N tokens from text already seen (summaries, edits)",
     )
 
+    group.add_argument(
+        "--no-replay", action="store_true", help="do not record and replay the decode step"
+    )
+
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -233,6 +237,7 @@ def _generation_options(args):
         repetition_penalty=args.repetition_penalty,
         seed=args.seed,
         prompt_lookup=args.prompt_lookup,
+        replay=not args.no_replay,
     )
 
 

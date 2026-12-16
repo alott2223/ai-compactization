@@ -142,3 +142,12 @@ def test_chat_survives_a_message_that_is_too_long(llama_dir, monkeypatch, capsys
     err = capsys.readouterr().err
     assert "--context" in err
     assert "tok/s" in err  # the next message was answered
+
+
+def test_replay_can_be_switched_off():
+    from compactize.cli import _generation_options
+
+    parser = build_parser()
+
+    assert _generation_options(parser.parse_args(["run", "m", "p"])).replay
+    assert not _generation_options(parser.parse_args(["run", "m", "p", "--no-replay"])).replay
