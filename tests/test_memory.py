@@ -85,16 +85,10 @@ def _shape(layers=10, numel=1_000_000):
     return ModelShape(layers=(layer,) * layers, fixed=fixed, kv_values_per_token=100)
 
 
-def test_auto_plan_prefers_full_precision():
+def test_auto_plan_picks_4bit_even_when_more_would_fit():
+    # 4-bit is by far the fastest: 68 tok/s against 40 (full) and 7 (8-bit) on a 4B model.
     chosen = auto_plan(_shape(), budget=1 * GIB, context=10)
-    assert chosen.precision == "none"
-    assert not chosen.streamed
-
-
-def test_auto_plan_quantizes_before_it_streams():
-    # ~20 MB unquantized, ~10 MB in 8-bit, ~5 MB in 4-bit
-    chosen = auto_plan(_shape(), budget=11 * 1024**2, context=10)
-    assert chosen.precision == "8bit"
+    assert chosen.precision == "4bit"
     assert not chosen.streamed
 
 

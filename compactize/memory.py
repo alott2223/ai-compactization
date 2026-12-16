@@ -201,18 +201,18 @@ def auto_plan(
     allow_stream: bool = True,
     force_stream: bool = False,
 ) -> Plan:
-    """Keep the best quality that fits on the device; otherwise stream 4-bit."""
-    options = {
-        "context": context,
-        "batch": batch,
-        "dtype_bytes": dtype_bytes,
-        "prefetch": prefetch,
-    }
-    if not force_stream:
-        for precision in PRECISIONS:
-            try:
-                return plan(shape, budget, precision, allow_stream=False, **options)
-            except PlanError:
-                if precision == PRECISIONS[-1] and not allow_stream:
-                    raise
-    return plan(shape, budget, "4bit", force_stream=force_stream, **options)
+    """4-bit, by far the fastest: all on the device if it fits, streamed if it does not.
+
+    Full precision and 8-bit keep more quality but are slower, so they are only used on request.
+    """
+    return plan(
+        shape,
+        budget,
+        "4bit",
+        context=context,
+        batch=batch,
+        dtype_bytes=dtype_bytes,
+        prefetch=prefetch,
+        allow_stream=allow_stream,
+        force_stream=force_stream,
+    )

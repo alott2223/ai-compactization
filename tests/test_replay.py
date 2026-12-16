@@ -1,5 +1,7 @@
 """Replaying a recorded decode step must give what the ordinary loop gives, only faster."""
 
+import warnings
+
 import pytest
 import torch
 from conftest import INPUT_IDS
@@ -92,3 +94,18 @@ def test_streamed_and_8bit_models_are_not_replayed(llama_dir, options):
 
     assert not reply(loaded, True).replayed
     loaded.close()
+
+
+def test_replay_adds_no_warnings(llama_dir):
+    loaded = load_tiny(llama_dir)
+    always = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)  # some warnings otherwise show only once per process
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reply(loaded, True)
+    finally:
+        torch.set_warn_always(always)
+
+    messages = [str(warning.message) for warning in caught]
+    assert not [m for m in messages if "past_key_values" in m or "Synchronization" in m]

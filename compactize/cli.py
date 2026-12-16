@@ -50,7 +50,7 @@ def _add_load_options(parser, quantization=True):
             "--quantization",
             choices=("auto", "4bit", "8bit", "none"),
             default="auto",
-            help="auto keeps the highest precision that fits, else streams 4-bit",
+            help="auto is 4-bit, the fastest; none and 8bit keep more quality",
         )
     _add_dtype(group)
     group.add_argument(

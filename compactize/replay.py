@@ -12,11 +12,16 @@ from __future__ import annotations
 
 import functools
 import inspect
+import warnings
 from contextlib import contextmanager
 
 import torch
 from transformers import StaticCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
+
+
+class ReplayError(Exception):
+    """The decode step could not be recorded."""
 
 
 def replayable(model) -> bool:
@@ -45,7 +50,8 @@ class Replayer:
         self.replays = 0
         self.forward = model.forward
         parameters = inspect.signature(self.forward).parameters
-        self._cache_argument = "cache" if "cache" in parameters else "past_key_values"
+        # transformers renamed the argument; `generate` takes it under the same name.
+        self.cache_argument = "cache" if "cache" in parameters else "past_key_values"
         self._token = torch.zeros((1, 1), dtype=torch.long, device=device)
         self._position = torch.zeros(1, dtype=torch.long, device=device)  # next cache slot
         self._mask = torch.full(
@@ -87,7 +93,9 @@ class Replayer:
         self._position.fill_(seen)
         self._mask[..., :seen] = 0
         mode = torch.cuda.get_sync_debug_mode()
-        torch.cuda.set_sync_debug_mode("error")
+        with warnings.catch_warnings():  # torch calls the mode a prototype: nothing to act on
+            warnings.filterwarnings("ignore", message="Synchronization debug mode")
+            torch.cuda.set_sync_debug_mode("error")
         try:
             self._step()
         except RuntimeError:
@@ -96,14 +104,21 @@ class Replayer:
             self._failed = True
             return False
         finally:
-            torch.cuda.set_sync_debug_mode(mode)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Synchronization debug mode")
+                torch.cuda.set_sync_debug_mode(mode)
         self._checked = True
         return True
 
     def _record(self) -> torch.cuda.CUDAGraph:
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            self._step()
+        try:
+            with torch.cuda.graph(graph):
+                self._step()
+        except RuntimeError as error:  # the check missed something; CUDA cannot be trusted now
+            raise ReplayError(
+                "recording the decode step failed for this model; run it again with --no-replay"
+            ) from error
         return graph
 
     def _step(self):
@@ -114,7 +129,7 @@ class Replayer:
             position_ids=self._position[None],
             use_cache=True,
             logits_to_keep=1,
-            **{self._cache_argument: self.cache},
+            **{self.cache_argument: self.cache},
         )
         self._logits.copy_(output.logits)
         self._position.add_(1)

@@ -171,7 +171,7 @@ def generate(
                     **inputs,
                     **arguments,
                     streamer=streamer,
-                    past_key_values=replayer.cache,
+                    **{replayer.cache_argument: replayer.cache},
                     cache_implementation=None,
                     disable_compile=True,
                 )
