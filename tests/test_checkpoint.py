@@ -47,3 +47,20 @@ def test_index_cannot_point_outside_the_model_directory(tmp_path):
 
     with pytest.raises(CheckpointError, match="outside"):
         Checkpoint(tmp_path)
+
+
+def test_only_a_couple_of_shards_stay_open(tmp_path):
+    # An open shard is committed memory in full, so a large model cannot keep them all.
+    files = {}
+    for index in range(5):
+        name = f"model-{index}.safetensors"
+        save_file({f"t{index}": torch.full((4,), float(index))}, tmp_path / name)
+        files[f"t{index}"] = name
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": files}))
+    checkpoint = Checkpoint(tmp_path)
+
+    values = [checkpoint.get(f"t{index}") for index in range(5)]
+
+    assert checkpoint.open_files == 2
+    assert [value[0].item() for value in values] == [0, 1, 2, 3, 4]
+    assert checkpoint.get("t0")[0].item() == 0  # reopened on demand

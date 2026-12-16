@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -34,8 +35,10 @@ from .streaming import Streamer
 from .system import available_ram
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-# Left free on the GPU for activations, the CUDA context and other programs.
+# Left free on the GPU for activations, the CUDA context and other programs. When the
+# others grow, Windows pages GPU memory to RAM without saying so, so leave more there.
 DEVICE_RESERVE = 1 * GIB
+WINDOWS_DEVICE_RESERVE = 2 * GIB
 
 _METADATA_FILES = ["*.json", "*.txt", "*.model", "*.tiktoken", "*.jinja"]
 
@@ -125,18 +128,24 @@ def compute_dtype(device: torch.device, requested: str = "auto") -> torch.dtype:
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
+def usable(capacity: int) -> int:
+    """What the planner may fill of `capacity` bytes of GPU memory."""
+    reserve = WINDOWS_DEVICE_RESERVE if sys.platform == "win32" else DEVICE_RESERVE
+    return capacity - min(reserve, capacity // 8)
+
+
 def device_budget(device: torch.device, limit: int | None = None) -> int:
     """Bytes the planner may fill."""
     if device.type != "cuda":
         return limit or int((available_ram() or 8 * GIB) * 0.8)
     free, total = torch.cuda.mem_get_info(device)
     cap = min(free, limit) if limit else free
-    if limit:
-        # Make the cap real; on Windows CUDA would otherwise spill into RAM unnoticed.
-        # The fraction covers the whole process, so add what it already holds.
-        held = torch.cuda.memory_reserved(device)
-        torch.cuda.set_per_process_memory_fraction(min(1.0, (cap + held) / total), device)
-    return cap - min(DEVICE_RESERVE, cap // 8)
+    # Never let the process take more than was free (or than asked): on Windows the excess
+    # would silently go to RAM, many times slower. The fraction covers the whole process,
+    # so add what it already holds.
+    held = torch.cuda.memory_reserved(device)
+    torch.cuda.set_per_process_memory_fraction(min(1.0, (cap + held) / total), device)
+    return usable(cap)
 
 
 def make_plan(
@@ -252,6 +261,8 @@ def load(
         model = _load_whole(reference, chosen, device_map, dtype, bool(manifest))
 
     tokenizer = AutoTokenizer.from_pretrained(metadata, trust_remote_code=False)
+    if device.type == "cuda":  # quantizing leaves freed blocks behind: hand them back
+        torch.cuda.empty_cache()
     seconds = time.perf_counter() - started
     return LoadedModel(
         model,

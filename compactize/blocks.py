@@ -96,30 +96,36 @@ class TensorBlock:
     def fetched(self) -> bool:
         return self._pending is not None
 
-    def fetch(self, stream=None) -> None:
-        """Start copying to the device; on `stream` the copy runs beside compute."""
+    def fetch(self, stream=None, into: torch.Tensor | None = None) -> None:
+        """Start copying to the device; on `stream` the copy runs beside compute.
+
+        `into` is a device buffer to reuse, at least `nbytes` long; without one a
+        buffer is allocated. The caller must know that nothing still reads it.
+        """
         if self._pending is not None:
             return
+        if into is None:
+            into = torch.empty(self.nbytes, dtype=torch.uint8, device=self.device)
         if stream is None:
-            self._pending = (self.host.to(self.device, copy=True), None)
+            into[: self.nbytes].copy_(self.host)
+            self._pending = (into, None)
             return
         with torch.cuda.stream(stream):
-            copy = self.host.to(self.device, non_blocking=True, copy=True)
-            self._pending = (copy, stream.record_event())
+            into[: self.nbytes].copy_(self.host, non_blocking=True)
+            self._pending = (into, stream.record_event())
 
     def activate(self) -> None:
         self.fetch()
         buffer, event = self._pending
         if event is not None:
-            current = torch.cuda.current_stream(self.device)
-            current.wait_event(event)
-            # Allocated on the copy stream: keep it alive until compute is done with it.
-            buffer.record_stream(current)
+            torch.cuda.current_stream(self.device).wait_event(event)
         self._bind(buffer)
 
-    def release(self) -> None:
+    def release(self) -> torch.Tensor | None:
+        """Point back at the host copy; returns the device buffer that held the layer."""
         self._bind(self.host)
-        self._pending = None
+        pending, self._pending = self._pending, None
+        return pending[0] if pending else None
 
 
 def _host_buffer(size: int, pin: bool) -> torch.Tensor:

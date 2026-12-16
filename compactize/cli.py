@@ -8,7 +8,7 @@ import sys
 from dataclasses import replace
 
 from . import __version__
-from .memory import GIB, PRECISIONS, PlanError, format_size, parse_size, plan
+from .memory import PRECISIONS, PlanError, format_size, parse_size, plan
 
 COMMANDS = ("run", "chat", "estimate", "pack", "bench", "doctor")
 _DTYPE_ALIASES = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
@@ -386,7 +386,7 @@ def _chat(args):
 def _estimate(args):
     import torch
 
-    from .loader import DTYPES, device_budget, resolve_device, resolve_model
+    from .loader import DTYPES, device_budget, resolve_device, resolve_model, usable
     from .skeleton import build_skeleton, describe
     from .system import available_ram
 
@@ -394,7 +394,7 @@ def _estimate(args):
 
     dtype = DTYPES["bf16" if args.dtype == "auto" else args.dtype]
     if args.gpu_memory:
-        budget = args.gpu_memory - min(GIB, args.gpu_memory // 8)
+        budget = usable(args.gpu_memory)
     elif torch.cuda.is_available():
         budget = device_budget(resolve_device("auto"))
     else:

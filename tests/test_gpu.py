@@ -77,3 +77,14 @@ def test_device_memory_stays_flat_across_passes(llama_dir):
 
     assert torch.cuda.memory_allocated() <= after_one
     loaded.close()
+
+
+def test_loading_hands_cached_memory_back(llama_dir):
+    scratch = torch.empty(256 * 2**20, dtype=torch.uint8, device="cuda")
+    del scratch  # stays reserved by the allocator
+    before = torch.cuda.memory_reserved()
+
+    loaded = load(str(llama_dir), LoadOptions(quantization="4bit", stream="always", context=64))
+
+    assert torch.cuda.memory_reserved() < before
+    loaded.close()

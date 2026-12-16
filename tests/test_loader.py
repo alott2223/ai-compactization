@@ -165,3 +165,33 @@ def test_4bit_means_nf4_with_double_quantization():
     assert (config.load_in_4bit, config.bnb_4bit_quant_type) == (True, "nf4")
     assert config.bnb_4bit_use_double_quant
     assert config.bnb_4bit_compute_dtype == torch.float16
+
+
+def fake_gpu(monkeypatch, free, held=0):
+    fractions = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * 2**30, 24 * 2**30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: held * 2**30)
+    monkeypatch.setattr(
+        torch.cuda, "set_per_process_memory_fraction", lambda f, device: fractions.append(f)
+    )
+    return fractions
+
+
+def test_the_process_may_never_take_more_than_was_free(monkeypatch):
+    from compactize import loader
+
+    fractions = fake_gpu(monkeypatch, free=20, held=2)
+
+    loader.device_budget(torch.device("cuda:0"))
+
+    assert fractions == [22 / 24]
+
+
+@pytest.mark.parametrize("platform,spare", [("win32", 2), ("linux", 1)])
+def test_windows_leaves_more_gpu_memory_for_other_programs(monkeypatch, platform, spare):
+    from compactize import loader
+
+    fake_gpu(monkeypatch, free=20)
+    monkeypatch.setattr(loader.sys, "platform", platform)
+
+    assert loader.device_budget(torch.device("cuda:0")) == (20 - spare) * 2**30

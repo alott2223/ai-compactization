@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from pathlib import Path
 
 from safetensors import safe_open
 
 MANIFEST = "compactize.json"
 FORMAT_VERSION = 1
+# An open shard is memory-mapped, which on Windows commits its whole size and fills RAM
+# as it is read. A layer's tensors can straddle two shards, so keep two open.
+_OPEN_SHARDS = 2
 
 
 class CheckpointError(Exception):
@@ -31,7 +35,7 @@ class Checkpoint:
         self.directory = Path(directory)
         index = self.directory / "model.safetensors.index.json"
         single = self.directory / "model.safetensors"
-        self._handles = {}
+        self._handles = OrderedDict()
         if index.is_file():
             self._files = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
         elif single.is_file():
@@ -45,8 +49,16 @@ class Checkpoint:
             if Path(name).name != name:
                 raise CheckpointError(f"index points outside the model directory: {name}")
 
+    @property
+    def open_files(self) -> int:
+        return len(self._handles)
+
     def _open(self, name):
-        if name not in self._handles:
+        if name in self._handles:
+            self._handles.move_to_end(name)
+        else:
+            if len(self._handles) >= _OPEN_SHARDS:
+                self._handles.popitem(last=False)[1].__exit__(None, None, None)
             self._handles[name] = safe_open(self.directory / name, framework="pt", device="cpu")
         return self._handles[name]
 

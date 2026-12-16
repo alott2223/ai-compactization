@@ -123,3 +123,35 @@ def test_reset_clears_layers_left_behind_by_an_interrupt():
     streamer.reset()
 
     assert not any(block.fetched for block in streamer.blocks)
+
+
+def test_streaming_takes_turns_in_a_fixed_set_of_device_buffers():
+    model, x = Stack(), torch.randn(2, 8)
+    expected = model(x)
+    streamer = Streamer(model.layers, indices=[0, 1, 2, 3, 4, 5], device="cpu", prefetch=1)
+
+    for _ in range(3):
+        assert torch.equal(model(x), expected)
+
+    assert streamer.buffers_allocated == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_reused_buffers_are_not_overwritten_while_still_being_read():
+    # Big enough that copies and compute overlap: a missing wait would corrupt results.
+    torch.manual_seed(0)
+    model = nn.Sequential(*(nn.Linear(2048, 2048, bias=False) for _ in range(12))).cuda()
+    x = torch.randn(256, 2048, device="cuda")
+    with torch.inference_mode():
+        expected = model(x)
+        streamer = Streamer(model, indices=range(12), device="cuda")
+        results = [model(x) for _ in range(5)]
+    before = torch.cuda.memory_allocated()
+
+    with torch.inference_mode():
+        model(x)
+
+    assert all(torch.equal(result, expected) for result in results)
+    assert streamer.buffers_allocated == 2
+    assert torch.cuda.memory_allocated() == before
+    streamer.remove()
