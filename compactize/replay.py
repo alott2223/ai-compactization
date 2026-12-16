@@ -22,6 +22,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 # A step reads the whole cache it is shown, so show it at most about twice what is in
 # use, and record again when that fills up.
 FIRST_CAPACITY = 256
+# transformers renamed this field too.
+_OUTPUT_CACHE = (
+    "cache" if "cache" in CausalLMOutputWithPast.__dataclass_fields__ else "past_key_values"
+)
 
 
 class ReplayError(Exception):
@@ -91,7 +95,7 @@ class Replayer:
             self._graph.replay()
             self.replays += 1
         self._used += 1
-        return CausalLMOutputWithPast(logits=self._logits, past_key_values=self.cache)
+        return CausalLMOutputWithPast(logits=self._logits, **{_OUTPUT_CACHE: self.cache})
 
     def _fit(self, used: int) -> None:
         """Show the step enough of the cache to hold one more token than `used`."""

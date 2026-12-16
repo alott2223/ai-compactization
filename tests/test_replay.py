@@ -1,5 +1,6 @@
 """Replaying a recorded decode step must give what the ordinary loop gives, only faster."""
 
+import logging
 import warnings
 
 import pytest
@@ -128,3 +129,18 @@ def test_the_step_scans_only_as_much_cache_as_it_needs(llama_dir, monkeypatch):
 
     assert (seen[1], seen[-1]) == (16, 64)
     assert torch.allclose(torch.stack(rows).float(), full.float(), atol=1e-4)
+
+
+def test_replay_logs_no_deprecation_messages(llama_dir):
+    loaded = load_tiny(llama_dir)
+    logging.Logger.warning_once.cache_clear()  # transformers otherwise says each thing once
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logging.getLogger("transformers").addHandler(handler)
+    try:
+        reply(loaded, True)
+    finally:
+        logging.getLogger("transformers").removeHandler(handler)
+
+    assert not [message for message in messages if "past_key_values" in message]
