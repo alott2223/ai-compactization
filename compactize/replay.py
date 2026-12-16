@@ -19,6 +19,10 @@ import torch
 from transformers import StaticCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+# A step reads the whole cache it is shown, so show it at most about twice what is in
+# use, and record again when that fills up.
+FIRST_CAPACITY = 256
+
 
 class ReplayError(Exception):
     """The decode step could not be recorded."""
@@ -47,6 +51,10 @@ class Replayer:
         embeddings = model.get_input_embeddings().weight
         device, dtype = embeddings.device, embeddings.dtype
         self.cache = StaticCache(config=model.config, max_cache_len=max_length)
+        self.capacity = max_length  # how much of the cache the step is shown
+        self._max_length = max_length
+        self._buffers = None  # each layer's full keys and values
+        self._used = 0  # cache slots taken
         self.replays = 0
         self.forward = model.forward
         parameters = inspect.signature(self.forward).parameters
@@ -77,11 +85,30 @@ class Replayer:
             if not self._check():
                 return self.forward(*args, **kwargs)
         else:
+            self._fit(self._used)
             if self._graph is None:
                 self._graph = self._record()
             self._graph.replay()
             self.replays += 1
+        self._used += 1
         return CausalLMOutputWithPast(logits=self._logits, past_key_values=self.cache)
+
+    def _fit(self, used: int) -> None:
+        """Show the step enough of the cache to hold one more token than `used`."""
+        capacity = FIRST_CAPACITY
+        while capacity <= used:
+            capacity *= 2
+        self._show(min(capacity, self._max_length))
+
+    def _show(self, capacity: int) -> None:
+        if capacity == self.capacity:
+            return
+        if self._buffers is None:
+            self._buffers = [(layer.keys, layer.values) for layer in self.cache.layers]
+        for layer, (keys, values) in zip(self.cache.layers, self._buffers, strict=True):
+            layer.keys, layer.values = keys[:, :, :capacity], values[:, :, :capacity]
+        self.capacity = capacity
+        self._graph = None  # it was recorded with the old size
 
     def _check(self) -> bool:
         """Take one real step while forbidding anything that waits for the GPU.
@@ -89,9 +116,10 @@ class Replayer:
         A recording cannot wait, and a failed recording leaves CUDA's random generator
         unusable, so a model that does has to be found out before recording.
         """
-        seen = int(self.cache.get_seq_length())
-        self._position.fill_(seen)
-        self._mask[..., :seen] = 0
+        self._used = int(self.cache.get_seq_length())
+        self._position.fill_(self._used)
+        self._mask[..., : self._used] = 0
+        self._fit(self._used)
         mode = torch.cuda.get_sync_debug_mode()
         with warnings.catch_warnings():  # torch calls the mode a prototype: nothing to act on
             warnings.filterwarnings("ignore", message="Synchronization debug mode")
@@ -100,7 +128,8 @@ class Replayer:
             self._step()
         except RuntimeError:
             for layer in self.cache.layers:  # some may already hold the new token
-                layer.cumulative_length.fill_(seen)
+                layer.cumulative_length.fill_(self._used)
+            self._show(self._max_length)  # the ordinary path wants all of it
             self._failed = True
             return False
         finally:
@@ -125,7 +154,7 @@ class Replayer:
         self._mask.index_fill_(3, self._position, 0.0)
         output = self.forward(
             input_ids=self._token,
-            attention_mask=self._mask,
+            attention_mask=self._mask[..., : self.capacity],
             position_ids=self._position[None],
             use_cache=True,
             logits_to_keep=1,

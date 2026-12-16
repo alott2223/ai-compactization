@@ -109,3 +109,22 @@ def test_replay_adds_no_warnings(llama_dir):
 
     messages = [str(warning.message) for warning in caught]
     assert not [m for m in messages if "past_key_values" in m or "Synchronization" in m]
+
+
+def test_the_step_scans_only_as_much_cache_as_it_needs(llama_dir, monkeypatch):
+    # Every cache entry is read at every step, so room for a long reply must not cost speed.
+    monkeypatch.setattr("compactize.replay.FIRST_CAPACITY", 16)
+    loaded = load_tiny(llama_dir)
+    ids = INPUT_IDS.repeat(1, 6).cuda()  # 48 tokens: outgrows 16, then 32
+
+    with torch.inference_mode():
+        full = loaded.model(ids, use_cache=False).logits[0, 4:]
+        with replaying(loaded.model, 128) as replayer:
+            step = {replayer.cache_argument: replayer.cache, "use_cache": True}
+            rows, seen = [loaded.model(ids[:, :5], **step).logits[0, -1]], []
+            for index in range(5, ids.shape[1]):
+                rows.append(loaded.model(ids[:, index : index + 1], **step).logits[0, -1].clone())
+                seen.append(replayer.capacity)
+
+    assert (seen[1], seen[-1]) == (16, 64)
+    assert torch.allclose(torch.stack(rows).float(), full.float(), atol=1e-4)
