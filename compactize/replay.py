@@ -19,6 +19,8 @@ import torch
 from transformers import StaticCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from .experts import ExpertBank
+
 # A step reads the whole cache it is shown, so show it at most about twice what is in
 # use, and record again when that fills up.
 FIRST_CAPACITY = 256
@@ -45,6 +47,8 @@ def replayable(model) -> bool:
         and all(kind == "full_attention" for kind in getattr(text, "layer_types", None) or ())
         # bitsandbytes reads data back to the host in 8-bit, which a recording cannot.
         and not any(type(module).__name__ == "Linear8bitLt" for module in model.modules())
+        # Experts in host memory are fetched once the router has chosen them.
+        and not any(isinstance(m, ExpertBank) and m.slots for m in model.modules())
     )
 
 

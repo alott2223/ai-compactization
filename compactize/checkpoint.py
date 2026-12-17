@@ -13,6 +13,8 @@ FORMAT_VERSION = 1
 # An open shard is memory-mapped, which on Windows commits its whole size and fills RAM
 # as it is read. A layer's tensors can straddle two shards, so keep two open.
 _OPEN_SHARDS = 2
+# Names transformers gives modules that older checkpoints spell differently.
+_ALIASES = ((".mlp.", ".block_sparse_moe."),)
 
 
 class CheckpointError(Exception):
@@ -71,6 +73,8 @@ class Checkpoint:
         if prefix:
             stem = f"{prefix}."
             candidates.append(name[len(stem) :] if name.startswith(stem) else stem + name)
+        for new, old in _ALIASES:
+            candidates += [c.replace(new, old, 1) for c in candidates if new in c]
         return next((c for c in candidates if c in self._files), None)
 
     def get(self, key: str):

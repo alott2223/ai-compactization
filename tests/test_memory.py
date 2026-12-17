@@ -4,6 +4,7 @@ import pytest
 
 from compactize.memory import (
     GIB,
+    ExpertShape,
     ModelShape,
     ModuleShape,
     PlanError,
@@ -130,3 +131,92 @@ def test_activations_grow_with_batch_and_prompt_length():
     assert large.device_bytes - large.kv_bytes - large.workspace_bytes == (
         small.device_bytes - small.kv_bytes - small.workspace_bytes
     )
+
+
+# -- models with experts ------------------------------------------------------------
+
+# Unquantized, 2 bytes a value: a layer is 8000 bytes of attention and 16 experts of 3000.
+EXPERTS = ExpertShape(count=16, matrices=((1000, 10), (500, 5)), top_k=2)
+LAYER = ModuleShape(((4000, 40),), 0, EXPERTS)
+MOE = ModelShape((LAYER,) * 8, ModuleShape((), 1000), kv_values_per_token=0)
+ATTENTION, EXPERT, LAYER_TOTAL = 8000, 3000, 8000 + 16 * 3000
+
+
+def moe_plan(budget, **options):
+    return plan(MOE, budget, "none", context=1, **options)
+
+
+def test_every_expert_counts_when_the_whole_model_fits():
+    chosen = moe_plan(10**7)
+
+    assert chosen.device_bytes - chosen.workspace_bytes == 2000 + 8 * LAYER_TOTAL
+    assert chosen.expert_offload == () and not chosen.streams
+
+
+def test_experts_are_offloaded_before_layers_are_streamed():
+    chosen = moe_plan(300_000)  # a whole model needs 450_000
+
+    assert not chosen.streams  # no layer is copied wholesale
+    assert chosen.device_bytes <= 300_000
+    assert len(chosen.expert_offload) == 5  # all it can keep resident is 3 layers of experts
+    assert chosen.expert_host_bytes == 5 * 16 * EXPERT
+    assert chosen.host_bytes == chosen.expert_host_bytes
+
+
+def test_offloaded_experts_cost_a_few_slots_on_the_device():
+    chosen = moe_plan(250_000, expert_slots=6)
+
+    cached = ATTENTION + 6 * EXPERT
+    assert chosen.expert_slots == 6
+    assert len(chosen.expert_offload) == 8
+    assert chosen.device_bytes >= 2000 + 8 * cached
+
+
+def test_only_the_picked_experts_move_each_token():
+    chosen = moe_plan(200_000)
+
+    assert chosen.moved_per_token == len(chosen.expert_offload) * 2 * EXPERT
+    assert chosen.speed(1e6) == pytest.approx(1e6 / chosen.moved_per_token)
+
+
+def test_a_speed_target_takes_the_least_memory_that_reaches_it():
+    everything_offloaded = 8 * 2 * EXPERT  # bytes a token moves with no experts on the device
+    bandwidth = 30 * everything_offloaded
+
+    slow_enough = moe_plan(10**7, target_speed=25, bandwidth=bandwidth)
+    quicker = moe_plan(10**7, target_speed=60, bandwidth=bandwidth)
+    fastest = moe_plan(10**7)
+
+    assert len(slow_enough.expert_offload) == 8  # nothing needs to stay
+    assert len(quicker.expert_offload) == 4  # half the layers keep their experts
+    assert quicker.speed(bandwidth) >= 60
+    assert slow_enough.device_bytes < quicker.device_bytes < fastest.device_bytes
+
+
+def test_a_speed_target_that_cannot_be_reached_still_gets_the_fastest_plan_that_fits():
+    bandwidth = 30 * 8 * 2 * EXPERT
+
+    chosen = moe_plan(200_000, target_speed=10_000, bandwidth=bandwidth)
+
+    assert chosen.device_bytes <= 200_000
+    assert chosen.speed(bandwidth) < 10_000
+    assert len(chosen.expert_offload) < 8 or chosen.speed(bandwidth) == pytest.approx(30)
+
+
+def test_stream_always_offloads_every_expert():
+    chosen = moe_plan(10**7, force_stream=True)
+
+    assert chosen.expert_offload == tuple(range(8))
+    assert not chosen.streams
+
+
+def test_experts_stay_on_the_device_when_streaming_is_not_allowed():
+    with pytest.raises(PlanError):
+        moe_plan(300_000, allow_stream=False)
+
+
+def test_layers_are_streamed_when_even_the_cached_experts_do_not_fit():
+    chosen = moe_plan(140_000)  # all offloaded would need 177_000
+
+    assert chosen.expert_offload == ()
+    assert chosen.streams

@@ -8,7 +8,8 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM
 from transformers.pytorch_utils import Conv1D
 
-from .memory import ModelShape, ModuleShape
+from .experts import find_experts, is_experts
+from .memory import ExpertShape, ModelShape, ModuleShape
 
 LINEAR_TYPES = (nn.Linear, Conv1D)  # GPT-2 writes its linear layers as Conv1D
 
@@ -54,9 +55,26 @@ def describe(model) -> ModelShape:
     output = model.get_output_embeddings()
     seen: set[int] = set()
 
+    top_k = _picks_per_token(model.config.get_text_config())
+    supported = {id(module) for _, module in find_experts(model)}
+
     def measure(modules) -> ModuleShape:
-        linear, other = [], 0
+        linear, other, experts = [], 0, None
         for module in modules:
+            if is_experts(module):
+                if id(module) not in supported:
+                    raise UnsupportedModel(
+                        f"{type(module).__name__} stores its experts in a layout "
+                        "that compactize cannot unpack"
+                    )
+                gate_up, down = module.gate_up_proj, module.down_proj
+                seen.update(id(p) for p in module._parameters.values())
+                experts = ExpertShape(
+                    gate_up.shape[0],
+                    ((gate_up[0].numel(), gate_up.shape[1]), (down[0].numel(), down.shape[1])),
+                    top_k,
+                )
+                continue
             for name, parameter in module._parameters.items():
                 if parameter is None or id(parameter) in seen:
                     continue
@@ -66,7 +84,7 @@ def describe(model) -> ModelShape:
                     linear.append((parameter.numel(), rows))
                 else:
                     other += parameter.numel()
-        return ModuleShape(tuple(linear), other)
+        return ModuleShape(tuple(linear), other, experts)
 
     per_layer = tuple(measure(layer.modules()) for layer in layers)
     fixed = measure(model.modules())  # whatever the layers did not already claim
@@ -76,3 +94,12 @@ def describe(model) -> ModelShape:
     kv_heads = getattr(text, "num_key_value_heads", None) or text.num_attention_heads
     kv_values = len(layers) * 2 * kv_heads * head_dim
     return ModelShape(per_layer, fixed, kv_values, text.hidden_size)
+
+
+def _picks_per_token(text_config) -> int:
+    """How many experts a token uses, whatever the config calls it."""
+    for name in ("num_experts_per_tok", "num_experts_per_token", "moe_top_k", "top_k"):
+        value = getattr(text_config, name, None)
+        if isinstance(value, int) and value > 0:
+            return value
+    return 2

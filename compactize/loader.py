@@ -20,6 +20,7 @@ from transformers import (
 from transformers.pytorch_utils import Conv1D
 
 from .checkpoint import Checkpoint, read_manifest
+from .experts import ExpertBank, find_experts
 from .memory import (
     GIB,
     PRECISIONS,
@@ -57,6 +58,9 @@ class LoadOptions:
     batch_size: int = 1
     prefetch: int = 1
     device: str = "auto"
+    expert_slots: int | None = None  # experts cached on the device, per offloaded layer
+    target_speed: float | None = None  # tokens per second to stay above, with the least memory
+    bandwidth: float | None = None  # host to device GB/s; measured when not given
 
 
 @dataclass
@@ -155,6 +159,7 @@ def make_plan(
     options: LoadOptions,
     dtype: torch.dtype,
     device: torch.device,
+    bandwidth: float | None = None,
 ) -> Plan:
     settings = {
         "context": options.context,
@@ -163,6 +168,9 @@ def make_plan(
         "prefetch": options.prefetch,
         "allow_stream": options.stream != "never",
         "force_stream": options.stream == "always",
+        "expert_slots": options.expert_slots,
+        "target_speed": options.target_speed,
+        "bandwidth": bandwidth,
     }
     if precision == "auto":
         if device.type != "cpu":
@@ -178,6 +186,7 @@ def choose_placement(
     options: LoadOptions,
     dtype: torch.dtype,
     device: torch.device,
+    bandwidth: float | None = None,
 ) -> tuple[Plan, bool]:
     """A plan, and whether it spreads the layers over every GPU.
 
@@ -186,13 +195,13 @@ def choose_placement(
     """
     single = failure = None
     try:
-        single = make_plan(shape, budgets[0], precision, options, dtype, device)
+        single = make_plan(shape, budgets[0], precision, options, dtype, device, bandwidth)
     except PlanError as error:
         failure = error
     if len(budgets) > 1 and options.stream != "always":
         whole = replace(options, stream="never")
         try:
-            spread = make_plan(shape, sum(budgets), precision, whole, dtype, device)
+            spread = make_plan(shape, sum(budgets), precision, whole, dtype, device, bandwidth)
         except PlanError:
             pass
         else:
@@ -228,22 +237,26 @@ def load(
         precision, dtype = manifest["quantization"], DTYPES[manifest["dtype"]]
 
     skeleton = build_skeleton(metadata, dtype)
+    has_experts = bool(find_experts(skeleton))
     budgets = [device_budget(device, options.max_gpu_memory)]
-    if device.type == "cuda" and options.device == "auto" and not options.max_gpu_memory:
+    spreading = device.type == "cuda" and options.device == "auto" and not options.max_gpu_memory
+    if spreading and not has_experts:  # experts are packed layer by layer, on one device
         budgets += [
             device_budget(torch.device(f"cuda:{index}"))
             for index in range(1, torch.cuda.device_count())
         ]
+    bandwidth = _link_speed(options, device) if has_experts else None
     chosen, spread = choose_placement(
-        describe(skeleton), budgets, precision, options, dtype, device
+        describe(skeleton), budgets, precision, options, dtype, device, bandwidth
     )
-    if chosen.streams and device.type == "cuda" and chosen.precision != "none":
+    layerwise = chosen.streams or has_experts
+    if layerwise and device.type == "cuda" and chosen.precision != "none":
         _require_bitsandbytes()
-    if chosen.streams and device.type != "cuda" and chosen.precision != "none":
-        raise LoadError("streaming quantized weights needs a CUDA GPU")
+    if layerwise and device.type != "cuda" and chosen.precision != "none":
+        raise LoadError("quantized weights need a CUDA GPU when layers or experts are packed")
 
     streamer = None
-    if chosen.streams:
+    if layerwise:
         ram = available_ram()
         if ram and chosen.host_bytes > ram:
             raise PlanError(
@@ -277,9 +290,26 @@ def load(
     )
 
 
+def _link_speed(options: LoadOptions, device: torch.device) -> float | None:
+    """Bytes per second from host memory to the device, if that matters and can be known."""
+    if options.bandwidth:
+        return options.bandwidth * 1e9
+    if device.type != "cuda":
+        return None
+    from .doctor import copy_speed
+
+    return copy_speed(device) * 1e9
+
+
 def describe_plan(chosen: Plan) -> str:
     precision = {"none": "full precision", "8bit": "8-bit", "4bit": "4-bit"}[chosen.precision]
     total = len(chosen.layer_bytes)
+    if chosen.expert_offload:
+        return (
+            f"{precision}, the experts of {len(chosen.expert_offload)} of {total} layers in RAM "
+            f"with {chosen.expert_slots} cached on the device each "
+            f"({format_size(chosen.device_bytes)} device, {format_size(chosen.host_bytes)} RAM)"
+        )
     if not chosen.streams:
         return (
             f"{precision}, all {total} layers on the device "
@@ -336,31 +366,36 @@ def _load_layerwise(model, directory, chosen, device, dtype, packed, status):
     _, layers = find_layers(model)
     streamer = Streamer(layers, (), device, chosen.prefetch)
     streamed = set(chosen.streamed)
+    experts = (frozenset(chosen.expert_offload), chosen.expert_slots)
 
     def place(index, name, layer):
         if index in streamed:
             streamer.add(layer)
         status(f"loaded layer {index + 1}/{len(layers)}")
 
-    fill_model(model, directory, chosen.precision, device, dtype, packed, place)
+    fill_model(model, directory, chosen.precision, device, dtype, packed, place, experts)
 
     model.eval().requires_grad_(False)
     if (directory / "generation_config.json").is_file():
         model.generation_config = GenerationConfig.from_pretrained(directory)
-    return model, streamer
+    return model, streamer if streamer.blocks else None
 
 
-def fill_model(model, directory, precision, device, dtype, packed, on_layer):
+def fill_model(
+    model, directory, precision, device, dtype, packed, on_layer, experts=(frozenset(), 0)
+):
     """Give a skeleton its weights, quantized as asked, one layer at a time.
 
     `on_layer(index, name, layer)` runs as soon as a layer is complete, so it can be
-    moved out of the way before the next one needs the memory.
+    moved out of the way before the next one needs the memory. `experts` is the layers
+    whose experts stay in host memory, and how many each caches on the device.
     """
     checkpoint = Checkpoint(directory)
     layers_name, layers = find_layers(model)
     output = model.get_output_embeddings()
     if precision != "none":
         _swap_in_quantized_linears(model, precision, dtype, keep=output)
+    _swap_in_expert_banks(model, layers_name, precision, dtype, *experts)
     filler = _Filler(checkpoint, model.base_model_prefix, device, dtype, packed)
 
     # Everything outside the layers stays on the device.
@@ -380,6 +415,16 @@ def fill_model(model, directory, precision, device, dtype, packed, on_layer):
         on_layer(index, prefix, layer)
     filler.check()
     checkpoint.close()
+
+
+def _swap_in_expert_banks(model, layers_name, precision, dtype, offloaded, slots):
+    """Replace each experts module with a bank that packs it, and only unpacks what is used."""
+    for name, module in find_experts(model):
+        layer = name.removeprefix(f"{layers_name}.").split(".")[0]
+        keep = slots if layer.isdigit() and int(layer) in offloaded else None
+        bank = ExpertBank.like(module, precision, dtype, slots=keep)
+        parent, _, leaf = name.rpartition(".")
+        setattr(model.get_submodule(parent), leaf, bank)
 
 
 def _swap_in_quantized_linears(model, precision, dtype, keep):
@@ -446,7 +491,17 @@ class _Filler:
         dtype = self.dtype if value.is_floating_point() else value.dtype
         return value.to(self.device, dtype=dtype, copy=True)
 
+    def _fill_bank(self, name, bank) -> None:
+        read = _expert_reader(self.checkpoint, name, self.prefix)
+        bank.allocate(self.device)
+        for number in range(bank.num_experts):
+            gate_up, down = (tensor.to(self.device, self.dtype) for tensor in read(number))
+            bank.set_expert(number, gate_up, down)
+
     def fill(self, name, module) -> None:
+        if isinstance(module, ExpertBank):
+            self._fill_bank(name, module)
+            return
         for leaf, parameter in list(module._parameters.items()):
             if parameter is None or not parameter.is_meta:
                 continue
@@ -520,3 +575,42 @@ class _Filler:
                 weight, requires_grad=False, has_fp16_weights=False
             ).to(self.device)
             module.init_8bit_state()
+
+
+# How checkpoints name an expert's three matrices: gate, up, down.
+_EXPERT_NAMES = (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2"))
+
+
+def _expert_reader(checkpoint, path, prefix):
+    """A function from an expert's number to its (gate and up joined, down) weights.
+
+    Checkpoints store experts one by one, as transformers' own loader expects, or already
+    stacked as `gate_up_proj` and `down_proj`.
+    """
+    stacked = [
+        checkpoint.resolve(f"{path}.{name}", prefix) for name in ("gate_up_proj", "down_proj")
+    ]
+    if all(stacked):
+        held = {}
+
+        def read_stacked(number):
+            for key in stacked:
+                held.setdefault(key, checkpoint.get(key))
+            return held[stacked[0]][number], held[stacked[1]][number]
+
+        return read_stacked
+
+    for gate, up, down in _EXPERT_NAMES:
+        first = checkpoint.resolve(f"{path}.0.{gate}.weight", prefix)
+        if first is None:
+            continue
+        stem = first.removesuffix(f".0.{gate}.weight")
+
+        def read(number, stem=stem, gate=gate, up=up, down=down):
+            def weight(name):
+                return checkpoint.get(f"{stem}.{number}.{name}.weight")
+
+            return torch.cat([weight(gate), weight(up)], dim=0), weight(down)
+
+        return read
+    raise LoadError(f"the checkpoint has no experts for {path}")

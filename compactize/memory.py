@@ -59,18 +59,53 @@ def weight_bytes(numel: int, rows: int, precision: str, dtype_bytes: int = 2) ->
     raise ValueError(f"unknown precision: {precision}")
 
 
+def expert_weight_bytes(numel: int, rows: int, precision: str, dtype_bytes: int = 2) -> int:
+    """Bytes of one expert matrix of `numel` values in `rows` rows, packed as a bank packs it."""
+    if precision == "4bit":
+        return math.ceil(numel / 2) + 2 * math.ceil(numel / 64)  # a 16-bit scale per 64 values
+    if precision == "8bit":
+        return numel + 2 * rows  # a 16-bit scale per row
+    if precision == "none":
+        return numel * dtype_bytes
+    raise ValueError(f"unknown precision: {precision}")
+
+
+@dataclass(frozen=True)
+class ExpertShape:
+    """The experts of one layer: `count` copies of the same few matrices."""
+
+    count: int
+    matrices: tuple[tuple[int, int], ...]  # (numel, rows) of one expert's weights
+    top_k: int  # how many a token uses
+
+    def each(self, precision: str, dtype_bytes: int = 2) -> int:
+        return sum(
+            expert_weight_bytes(numel, rows, precision, dtype_bytes)
+            for numel, rows in self.matrices
+        )
+
+    def bytes(self, precision: str, dtype_bytes: int = 2) -> int:
+        return self.count * self.each(precision, dtype_bytes)
+
+    def decoded(self, dtype_bytes: int = 2) -> int:
+        """Bytes of one expert once unpacked."""
+        return sum(numel for numel, _ in self.matrices) * dtype_bytes
+
+
 @dataclass(frozen=True)
 class ModuleShape:
     """Sizes of one group of weights."""
 
     linear: tuple[tuple[int, int], ...]  # (numel, rows) of each quantizable weight
     other: int  # values that always stay in the compute dtype
+    experts: ExpertShape | None = None
 
     def bytes(self, precision: str, dtype_bytes: int = 2) -> int:
         quantizable = sum(
             weight_bytes(numel, rows, precision, dtype_bytes) for numel, rows in self.linear
         )
-        return quantizable + self.other * dtype_bytes
+        experts = self.experts.bytes(precision, dtype_bytes) if self.experts else 0
+        return quantizable + self.other * dtype_bytes + experts
 
 
 @dataclass(frozen=True)
@@ -91,6 +126,12 @@ class Plan:
     kv_bytes: int
     prefetch: int = 1
     workspace_bytes: int = 0  # activations while a prompt is processed
+    # Layers whose experts stay in host memory, with a few cached on the device.
+    expert_offload: tuple[int, ...] = ()
+    expert_slots: int = 0  # experts cached on the device, per offloaded layer
+    expert_host_bytes: int = 0
+    expert_cache_bytes: int = 0  # the part of `layer_bytes` that is those caches
+    expert_moved: int = 0  # bytes copied per token for them when nothing is cached
 
     @property
     def streams(self) -> bool:
@@ -112,12 +153,26 @@ class Plan:
 
     @property
     def host_bytes(self) -> int:
-        """System RAM that holds the streamed layers."""
-        return sum(self.layer_bytes[i] for i in self.streamed)
+        """System RAM that holds the streamed layers and the offloaded experts."""
+        return sum(self.layer_bytes[i] for i in self.streamed) + self.expert_host_bytes
+
+    @property
+    def moved_per_token(self) -> int:
+        """Bytes that cross to the device for every token, if nothing was cached."""
+        return sum(self.layer_bytes[i] for i in self.streamed) + self.expert_moved
+
+    def speed(self, bandwidth: float) -> float | None:
+        """Tokens per second the copies allow at `bandwidth` bytes per second."""
+        return bandwidth / self.moved_per_token if self.moved_per_token else None
 
     @property
     def weight_bytes(self) -> int:
-        return self.fixed_bytes + sum(self.layer_bytes)
+        return (
+            self.fixed_bytes
+            + sum(self.layer_bytes)
+            - self.expert_cache_bytes
+            + (self.expert_host_bytes)
+        )
 
 
 def _spread(total: int, count: int) -> tuple[int, ...]:
@@ -153,6 +208,78 @@ def kv_bytes(shape: ModelShape, context: int, batch: int = 1, dtype_bytes: int =
     return shape.kv_values_per_token * context * batch * dtype_bytes
 
 
+def _expert_workspace(shape: ModelShape, dtype_bytes: int) -> int:
+    """Memory for unpacking the experts a step picks, plus a few being worked on."""
+    return (
+        max(
+            ((layer.experts.top_k + 3) * layer.experts.decoded(dtype_bytes))
+            for layer in shape.layers
+            if layer.experts
+        )
+        if any(layer.experts for layer in shape.layers)
+        else 0
+    )
+
+
+def _offload_experts(
+    shape, layer_bytes, precision, dtype_bytes, available, parts, options
+) -> Plan | None:
+    """Keep experts in host memory, a few cached on the device; None if that does not fit.
+
+    Without a speed target, as many layers as fit keep every expert on the device.
+    With one, as few do as still reach the speed (assuming the worst: nothing cached).
+    """
+    fixed, cache, workspace, prefetch = parts
+    slots, force, target_speed, bandwidth = options
+    moe = [i for i, layer in enumerate(shape.layers) if layer.experts]
+    each = {i: shape.layers[i].experts.each(precision, dtype_bytes) for i in moe}
+    kept = {
+        i: min(shape.layers[i].experts.count, slots or 2 * shape.layers[i].experts.top_k)
+        for i in moe
+    }
+    whole = {i: shape.layers[i].experts.count * each[i] for i in moe}
+    offloaded_bytes = {i: layer_bytes[i] - whole[i] + kept[i] * each[i] for i in moe}
+    extra = {i: whole[i] - kept[i] * each[i] for i in moe}
+    moved = {i: shape.layers[i].experts.top_k * each[i] for i in moe}
+
+    needed = sum(layer_bytes) - sum(layer_bytes[i] for i in moe) + sum(offloaded_bytes.values())
+    spare = available - needed
+    if spare < 0:
+        return None
+
+    offloaded = set(moe)
+    traffic = sum(moved.values())
+    limit = bandwidth / target_speed if target_speed and bandwidth else None
+    if not force:
+        for i in moe:
+            if limit is not None and traffic <= limit:
+                break
+            if extra[i] > spare:
+                continue
+            offloaded.discard(i)
+            spare -= extra[i]
+            traffic -= moved[i]
+
+    adjusted = tuple(
+        offloaded_bytes[i] if i in offloaded else layer_bytes[i] for i in range(len(layer_bytes))
+    )
+    return Plan(
+        precision,
+        adjusted,
+        tuple(range(len(layer_bytes))),
+        (),
+        fixed,
+        cache,
+        prefetch,
+        workspace,
+        expert_offload=tuple(sorted(offloaded)),
+        expert_slots=max((kept[i] for i in offloaded), default=0),
+        expert_host_bytes=sum(whole[i] for i in offloaded),
+        expert_cache_bytes=sum(kept[i] * each[i] for i in offloaded),
+        expert_moved=sum(moved[i] for i in offloaded),
+    )
+
+
 def plan(
     shape: ModelShape,
     budget: int,
@@ -163,13 +290,40 @@ def plan(
     prefetch: int = 1,
     allow_stream: bool = True,
     force_stream: bool = False,
+    expert_slots: int | None = None,
+    target_speed: float | None = None,
+    bandwidth: float | None = None,
 ) -> Plan:
-    """Place a model at one precision within `budget` bytes of device memory."""
+    """Place a model at one precision within `budget` bytes of device memory.
+
+    For a model with experts, `expert_slots` sets how many each offloaded layer caches,
+    and `target_speed` (tokens per second, at `bandwidth` bytes per second) asks for the
+    least device memory that is still fast enough. Layers without experts cannot skip
+    any bytes, so a target changes nothing for them.
+    """
     layer_bytes = tuple(layer.bytes(precision, dtype_bytes) for layer in shape.layers)
     fixed = shape.fixed.bytes(precision, dtype_bytes)
     cache = kv_bytes(shape, context, batch, dtype_bytes)
     workspace = _ACTIVATIONS * batch * context * shape.hidden_size * dtype_bytes
+    workspace += _expert_workspace(shape, dtype_bytes)
     available = budget - fixed - cache - workspace
+    if allow_stream and any(layer.experts for layer in shape.layers):
+        wanted = force_stream or sum(layer_bytes) > available or (target_speed and bandwidth)
+        offload = (
+            _offload_experts(
+                shape,
+                layer_bytes,
+                precision,
+                dtype_bytes,
+                available,
+                (fixed, cache, workspace, prefetch),
+                (expert_slots, force_stream, target_speed, bandwidth),
+            )
+            if wanted
+            else None
+        )
+        if offload is not None:
+            return offload
     everything = tuple(range(len(layer_bytes)))
     too_big = (
         f"does not fit: {precision} weights, KV cache and activations need "
@@ -200,6 +354,7 @@ def auto_plan(
     prefetch: int = 1,
     allow_stream: bool = True,
     force_stream: bool = False,
+    **experts,
 ) -> Plan:
     """4-bit, by far the fastest: all on the device if it fits, streamed if it does not.
 
@@ -215,4 +370,5 @@ def auto_plan(
         prefetch=prefetch,
         allow_stream=allow_stream,
         force_stream=force_stream,
+        **experts,
     )
