@@ -40,6 +40,7 @@ BLOCK = 64  # values that share one NF4 scale
 _ALIGNMENT = 16  # of every stored array inside a row
 # Decoding every pick of a step at once costs memory in proportion to the picks.
 _BATCH_BYTES = 512 * 1024**2
+_DECAY_EVERY = 64  # per expert: a layer's usage counts halve after this many requests each
 
 
 @cache
@@ -206,7 +207,7 @@ class ExpertBank(nn.Module):
 
     With `slots` unset the table lives on `device` and moves with the layer that holds
     it. With `slots` set it stays in host memory and `slots` experts are cached on the
-    device, the ones used last.
+    device: the ones that have been picked most, recent use breaking ties.
     """
 
     def __init__(
@@ -247,6 +248,8 @@ class ExpertBank(nn.Module):
         self._host = self._cache = None
         self._where: OrderedDict[int, int] = OrderedDict()  # expert -> slot, oldest first
         self._unused: list[int] = []
+        self._uses = [0] * num_experts  # how often each was picked lately, cached or not
+        self._requests_since_decay = 0
         if device is not None:
             self.allocate(device)
 
@@ -263,6 +266,7 @@ class ExpertBank(nn.Module):
         )
         self._where.clear()
         self._unused = list(range(self.slots))
+        self._uses = [0] * self.num_experts
 
     @classmethod
     def like(cls, module, precision, dtype, device=None, slots=None):
@@ -327,14 +331,24 @@ class ExpertBank(nn.Module):
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         tokens, picks = top_k_index.shape
-        if self.slots is None and tokens * picks <= max(self.batched_limit, picks):
-            return self._together(hidden_states, top_k_index, top_k_weights)
+        if tokens * picks <= max(self.batched_limit, picks):
+            if self.slots is None:
+                return self._together(hidden_states, top_k_index, top_k_weights, self.table)
+            picked = top_k_index.reshape(-1).tolist()  # the one wait: which experts to fetch
+            distinct = sorted(set(picked))
+            if len(distinct) <= self.slots:
+                _, positions = self._rows_for(distinct)
+                slot = dict(zip(distinct, positions, strict=True))
+                where = torch.tensor([slot[number] for number in picked], device=top_k_index.device)
+                return self._together(
+                    hidden_states, where.reshape(tokens, picks), top_k_weights, self._cache
+                )
         return self._one_by_one(hidden_states, top_k_index, top_k_weights)
 
-    def _together(self, hidden_states, top_k_index, top_k_weights):
+    def _together(self, hidden_states, top_k_index, top_k_weights, table):
         """Decode every pick at once. Nothing waits on the device, so a recording can run it."""
         tokens, picks = top_k_index.shape
-        rows = self.table[top_k_index.reshape(-1)]
+        rows = table[top_k_index.reshape(-1)]
         gate_up, down = self._decode(rows, hidden_states.dtype)
         x = hidden_states.repeat_interleave(picks, dim=0).unsqueeze(-1)
         gate, up = torch.bmm(gate_up, x).squeeze(-1).chunk(2, dim=-1)
@@ -373,6 +387,7 @@ class ExpertBank(nn.Module):
         wanted = set(chosen)
         positions = []
         self.requested += len(chosen)
+        self._count_uses(chosen)
         for number in chosen:
             if number in self._where:
                 self._where.move_to_end(number)
@@ -384,8 +399,20 @@ class ExpertBank(nn.Module):
             positions.append(self._where[number])
         return self._cache, positions
 
+    def _count_uses(self, chosen: list[int]) -> None:
+        for number in chosen:
+            self._uses[number] += 1
+        self._requests_since_decay += len(chosen)
+        if self._requests_since_decay >= _DECAY_EVERY * self.num_experts:
+            self._uses = [count // 2 for count in self._uses]  # old habits fade
+            self._requests_since_decay = 0
+
     def _evict(self, keep: set[int]) -> int:
-        victim = next(number for number in self._where if number not in keep)
+        """Free the slot of the least picked cached expert (the oldest of equals)."""
+        victim = min(
+            (number for number in self._where if number not in keep),
+            key=self._uses.__getitem__,
+        )
         return self._where.pop(victim)
 
 

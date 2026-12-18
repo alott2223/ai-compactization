@@ -229,3 +229,45 @@ def test_the_decoding_path_can_be_recorded_and_replayed():
         held[0].copy_(hidden), held[1].copy_(index), held[2].copy_(weights)
         graph.replay()
         assert torch.equal(recorded, bank(*held))
+
+
+def test_the_cache_keeps_the_experts_used_most_not_just_the_ones_used_last():
+    bank = bank_of(reference(), "8bit", slots=3)
+    hidden, _, weights = routing(1)
+
+    def step(*picks):
+        bank(hidden, torch.tensor([list(picks)]), weights)
+
+    for _ in range(10):  # experts 0 and 1 are the busy ones
+        step(0, 1)
+    for fresh in (2, 3, 4, 5):  # a burst of one-off experts, each with busy expert 0
+        step(fresh, 0)
+    copied = bank.copied
+
+    step(0, 1)  # back to the busy pair
+
+    assert bank.copied == copied  # expert 1 was not pushed out by the burst
+
+
+def test_offloaded_decoding_unpacks_all_the_picks_at_once(monkeypatch):
+    experts = reference()
+    resident = bank_of(experts, "8bit")
+    offloaded = bank_of(experts, "8bit", slots=3)
+    inputs = routing(1)
+    expected = resident(*inputs)
+
+    def refuse(*args, **kwargs):
+        pytest.fail("a token was decoded one expert at a time")
+
+    monkeypatch.setattr(ExpertBank, "_one_by_one", refuse)
+
+    assert torch.allclose(offloaded(*inputs), expected, atol=1e-5)
+
+
+def test_a_token_with_more_picks_than_slots_still_works_when_offloaded():
+    experts = reference()
+    resident = bank_of(experts, "8bit")
+    offloaded = bank_of(experts, "8bit", slots=1)  # two picks, one slot
+    inputs = routing(1, seed=4)
+
+    assert torch.allclose(offloaded(*inputs), resident(*inputs), atol=1e-5)
