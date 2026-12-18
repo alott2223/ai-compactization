@@ -92,3 +92,10 @@ def test_a_failed_pack_leaves_nothing_behind(llama_dir, tmp_path, monkeypatch):
         pack(str(llama_dir), output)
 
     assert not output.exists()
+
+
+def test_a_model_with_experts_is_not_packed_rather_than_packed_without_them(mixtral_dir, tmp_path):
+    with pytest.raises(PackError, match="experts"):
+        pack(str(mixtral_dir), tmp_path / "out", device="cpu")
+
+    assert not (tmp_path / "out").exists()

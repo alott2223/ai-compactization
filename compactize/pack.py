@@ -12,6 +12,7 @@ from torch import nn
 from transformers import AutoTokenizer
 
 from .checkpoint import FORMAT_VERSION, MANIFEST, read_manifest
+from .experts import find_experts
 from .loader import (
     DTYPES,
     compute_dtype,
@@ -84,6 +85,12 @@ def pack(
     Only one layer is held at a time, so models far larger than RAM can be packed.
     """
     device = resolve_device(device)
+    metadata = resolve_model(reference, weights=False)
+    if find_experts(build_skeleton(metadata, compute_dtype(device, dtype))):
+        raise PackError(
+            "this model has experts, which cannot be packed yet; load it directly, "
+            "which already keeps them packed in memory"
+        )
     if device.type != "cuda":
         raise PackError("packing quantizes the weights on a CUDA GPU, and none is selected")
     output = Path(output)

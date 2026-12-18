@@ -22,6 +22,13 @@ def _positive(text):
     return value
 
 
+def _positive_number(text):
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
 def _size(text):
     try:
         return parse_size(text)
@@ -65,6 +72,26 @@ def _add_load_options(parser, quantization=True):
     group.add_argument("--context", type=_positive, help="tokens of KV cache to leave room for")
     group.add_argument("--prefetch", type=_positive, default=1, help="streamed layers copied ahead")
     group.add_argument("--device", default="auto", help="cuda, cuda:1 or cpu")
+    experts = parser.add_argument_group("mixture-of-experts models")
+    experts.add_argument(
+        "--target-speed",
+        type=_positive_number,
+        metavar="TOKENS",
+        help="use the least GPU memory that is still expected to write this many tokens a second",
+    )
+    experts.add_argument(
+        "--expert-cache",
+        type=_positive,
+        metavar="N",
+        help="experts each layer keeps on the GPU when the rest stay in RAM (default: twice "
+        "the number a token uses)",
+    )
+    experts.add_argument(
+        "--bandwidth",
+        type=float,
+        metavar="GB/S",
+        help="host to GPU copy speed to plan with (default: measured)",
+    )
 
 
 def _add_generation_options(parser):
@@ -135,6 +162,13 @@ def build_parser():
         type=float,
         metavar="GB/S",
         help="host to GPU copy speed (default: measured, or 18 without a GPU)",
+    )
+    estimate.add_argument("--expert-cache", type=_positive, metavar="N")
+    estimate.add_argument(
+        "--target-speed",
+        type=_positive_number,
+        metavar="TOKENS",
+        help="for models with experts: the least GPU memory that is still this fast",
     )
     _add_dtype(estimate)
 
@@ -223,6 +257,9 @@ def _load_options(args, context, batch_size=1, quantization=None):
         batch_size=batch_size,
         prefetch=args.prefetch,
         device=args.device,
+        expert_slots=args.expert_cache,
+        target_speed=args.target_speed,
+        bandwidth=args.bandwidth,
     )
 
 
@@ -286,11 +323,17 @@ def _load_models(args, context, batch_size, status):
     return loaded, draft
 
 
-def _report(result, status):
+def _report(result, status, loaded=None):
     status(
         f"[{result.new_tokens} tokens in {result.seconds:.1f} s, "
         f"{result.tokens_per_second:.1f} tok/s, first after {result.first_token_seconds:.2f} s]"
     )
+    if loaded:
+        from .experts import cache_report
+
+        cache = cache_report(loaded.model)
+        if cache:
+            status(cache)
 
 
 def _read_prompts(args):
@@ -333,7 +376,7 @@ def _run(args):
         else:
             result = generate(loaded, inputs, options, on_text=_write, draft=draft)
             _write("\n")
-        _report(result, status)
+        _report(result, status, loaded)
     return 0
 
 
@@ -383,7 +426,7 @@ def _chat(args):
             print(f"error: {error}", file=sys.stderr)
             continue
         _write("\n")
-        _report(result, status)
+        _report(result, status, loaded)
         history.append({"role": "assistant", "content": result.texts[0]})
     return 0
 
@@ -407,9 +450,12 @@ def _estimate(args):
 
     shape = describe(build_skeleton(resolve_model(args.model, weights=False), dtype))
     parameters = sum(
-        group.other + sum(numel for numel, _ in group.linear)
+        group.other
+        + sum(numel for numel, _ in group.linear)
+        + (group.experts.count * sum(n for n, _ in group.experts.matrices) if group.experts else 0)
         for group in (shape.fixed, *shape.layers)
     )
+    has_experts = any(layer.experts for layer in shape.layers)
     bandwidth = args.bandwidth
     if not bandwidth and torch.cuda.is_available():
         from .doctor import copy_speed
@@ -432,6 +478,9 @@ def _estimate(args):
                 context=args.context,
                 batch=args.batch_size,
                 dtype_bytes=dtype.itemsize,
+                expert_slots=args.expert_cache,
+                target_speed=args.target_speed,
+                bandwidth=bandwidth * 1e9,
             )
         except PlanError:
             total = shape.fixed.bytes(precision, dtype.itemsize) + sum(
@@ -439,9 +488,12 @@ def _estimate(args):
             )
             rows.append((_NAMES[precision], format_size(total), "-", "does not fit", "", "", ""))
             continue
-        if chosen.streams:
-            layers = f"{len(chosen.streamed)}/{len(chosen.layer_bytes)} streamed"
-            speed = f"{bandwidth * 1e9 / chosen.host_bytes:.1f} tok/s"
+        if chosen.expert_offload or chosen.streams:
+            if chosen.expert_offload:
+                layers = f"experts of {len(chosen.expert_offload)}/{len(chosen.layer_bytes)} in RAM"
+            else:
+                layers = f"{len(chosen.streamed)}/{len(chosen.layer_bytes)} streamed"
+            speed = f"{chosen.speed(bandwidth * 1e9):.1f} tok/s"
             host = format_size(chosen.host_bytes)
             if ram and chosen.host_bytes > ram:
                 host, speed = f"{host}: not enough RAM", "-"
@@ -462,6 +514,11 @@ def _estimate(args):
     for row in rows:
         print(
             "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+        )
+    if has_experts:
+        print(
+            "\nExperts in RAM: only the experts a token picks are copied, so the speed shown is "
+            "a floor; experts that are still cached on the GPU from the last token are free."
         )
     if ram:
         print(f"\nRAM free on this machine: {format_size(ram)}")

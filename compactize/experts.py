@@ -227,6 +227,7 @@ class ExpertBank(nn.Module):
         self.slots = None if slots is None else min(slots, num_experts)
         self.precision = precision
         self.copied = 0  # experts moved to the device because they were not cached
+        self.requested = 0  # experts asked for, cached or not
         codec = codec_for(precision, dtype)
         self._matrices = []  # (codec, shape, [(offset, bytes, dtype, shape)] of each part)
         end = 0
@@ -371,6 +372,7 @@ class ExpertBank(nn.Module):
             return self.table, chosen
         wanted = set(chosen)
         positions = []
+        self.requested += len(chosen)
         for number in chosen:
             if number in self._where:
                 self._where.move_to_end(number)
@@ -385,3 +387,25 @@ class ExpertBank(nn.Module):
     def _evict(self, keep: set[int]) -> int:
         victim = next(number for number in self._where if number not in keep)
         return self._where.pop(victim)
+
+
+def _offloaded(model) -> list[ExpertBank]:
+    return [m for m in model.modules() if isinstance(m, ExpertBank) and m.slots is not None]
+
+
+def reset_cache_stats(model) -> None:
+    for bank in _offloaded(model):
+        bank.copied = bank.requested = 0
+
+
+def cache_report(model) -> str | None:
+    """How often the experts a token needed were already on the device, if any are cached."""
+    banks = _offloaded(model)
+    requested = sum(bank.requested for bank in banks)
+    if not requested:
+        return None
+    copied = sum(bank.copied for bank in banks)
+    return (
+        f"expert cache: {1 - copied / requested:.0%} of the experts needed were already on "
+        f"the GPU ({copied} of {requested} copied)"
+    )

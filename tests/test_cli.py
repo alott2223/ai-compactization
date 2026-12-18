@@ -151,3 +151,35 @@ def test_replay_can_be_switched_off():
 
     assert _generation_options(parser.parse_args(["run", "m", "p"])).replay
     assert not _generation_options(parser.parse_args(["run", "m", "p", "--no-replay"])).replay
+
+
+def test_expert_options_reach_the_loader():
+    from compactize.cli import _load_options
+
+    args = build_parser().parse_args(
+        ["run", "m", "p", "--expert-cache", "3", "--target-speed", "25", "--bandwidth", "20"]
+    )
+
+    options = _load_options(args, 128)
+
+    assert (options.expert_slots, options.target_speed, options.bandwidth) == (3, 25.0, 20.0)
+
+
+def test_estimate_says_how_experts_would_be_kept(mixtral_dir, capsys):
+    base = ["estimate", str(mixtral_dir), "--context", "16", "--bandwidth", "20"]
+
+    assert main([*base, "--gpu-memory", "500KB", "--expert-cache", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "experts of" in out and "in RAM" in out
+    assert "tok/s" in out
+
+
+def test_a_run_reports_how_often_the_expert_cache_helped(mixtral_dir, capsys):
+    code = main(
+        ["run", str(mixtral_dir), "hello", "--max-new-tokens", "8", *CPU]
+        + ["--stream", "always", "--expert-cache", "2"]
+    )
+
+    assert code == 0
+    assert "expert cache" in capsys.readouterr().err

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 from transformers import TextStreamer
 
+from .experts import reset_cache_stats
 from .replay import replayable, replaying
 
 
@@ -150,6 +151,7 @@ def generate(
 
     if loaded.streamer:
         loaded.streamer.reset()
+    reset_cache_stats(loaded.model)
     inputs = inputs.to(loaded.device)
     cuda = loaded.device.type == "cuda"
     if cuda:
