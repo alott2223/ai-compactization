@@ -14,7 +14,11 @@ FORMAT_VERSION = 1
 # as it is read. A layer's tensors can straddle two shards, so keep two open.
 _OPEN_SHARDS = 2
 # Names transformers gives modules that older checkpoints spell differently.
-_ALIASES = ((".mlp.", ".block_sparse_moe."),)
+_ALIASES = (
+    (".mlp.", ".block_sparse_moe."),  # mixtral
+    ("lm_head.", "embed_out."),  # gpt-neox
+    (".router.weight", ".router.layer.weight"),  # granite
+)
 
 
 class CheckpointError(Exception):

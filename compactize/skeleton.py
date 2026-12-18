@@ -33,6 +33,7 @@ def build_skeleton(source, dtype: torch.dtype):
         except ValueError as error:
             if "attention" not in str(error).lower() and "sdpa" not in str(error).lower():
                 raise
+            config = load_config(source)  # the failed attempt left sdpa in the old one
             model = AutoModelForCausalLM.from_config(config, dtype=dtype, trust_remote_code=False)
     if config.get_text_config().tie_word_embeddings:
         # init_empty_weights gives each assignment its own parameter, which unties them.

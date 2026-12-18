@@ -581,16 +581,27 @@ class _Filler:
 _EXPERT_NAMES = (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2"))
 
 
+def _stacked_keys(checkpoint, path, prefix):
+    """The checkpoint's two stacked tensors (gate and up joined, down), if it has them."""
+    beside = path.rsplit(".", 1)[0]
+    for place, names, suffix in (
+        (path, ("gate_up_proj", "down_proj"), ""),
+        (beside, ("input_linear", "output_linear"), ".weight"),  # granite
+    ):
+        keys = [checkpoint.resolve(f"{place}.{name}{suffix}", prefix) for name in names]
+        if all(keys):
+            return keys
+    return None
+
+
 def _expert_reader(checkpoint, path, prefix):
     """A function from an expert's number to its (gate and up joined, down) weights.
 
     Checkpoints store experts one by one, as transformers' own loader expects, or already
     stacked as `gate_up_proj` and `down_proj`.
     """
-    stacked = [
-        checkpoint.resolve(f"{path}.{name}", prefix) for name in ("gate_up_proj", "down_proj")
-    ]
-    if all(stacked):
+    stacked = _stacked_keys(checkpoint, path, prefix)
+    if stacked:
         held = {}
 
         def read_stacked(number):
