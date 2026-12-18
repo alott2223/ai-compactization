@@ -10,6 +10,7 @@ from conftest import save_model
 from transformers import AutoModelForCausalLM
 
 from compactize.loader import LoadOptions, load
+from compactize.skeleton import UnsupportedModel
 
 BASE = {
     "vocab_size": 103,
@@ -49,6 +50,25 @@ CASES = {
     "olmoe": ("OlmoeConfig", {"num_experts": 4, **EXPERTS}),
     "granite-moe": ("GraniteMoeConfig", {"num_local_experts": 4, **EXPERTS}),
 }
+
+
+def gemma3_with_vision():
+    """The checkpoints google publishes: a text model with a vision tower beside it."""
+    text = transformers.Gemma3TextConfig(
+        **{**BASE, "head_dim": 16, "sliding_window": 8, "tie_word_embeddings": True}
+    )
+    vision = transformers.SiglipVisionConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=3,
+        num_attention_heads=2,
+        image_size=28,
+        patch_size=14,
+    )
+    return transformers.Gemma3Config(text_config=text, vision_config=vision, mm_tokens_per_image=4)
+
+
+CASES["gemma3-with-vision"] = gemma3_with_vision
 INPUT = torch.tensor([[2, 10, 20, 30, 40, 50, 60, 70, 80, 90, 11, 22]])
 CPU = {"device": "cpu", "dtype": "fp32", "context": 64}
 
@@ -59,9 +79,12 @@ def built(tmp_path_factory):
 
     def build(name):
         if name not in made:
-            config_name, overrides = CASES[name]
             torch.manual_seed(0)
-            config = getattr(transformers, config_name)(**{**BASE, **overrides})
+            if callable(CASES[name]):
+                config = CASES[name]()
+            else:
+                config_name, overrides = CASES[name]
+                config = getattr(transformers, config_name)(**{**BASE, **overrides})
             model = AutoModelForCausalLM.from_config(config).eval()
             made[name] = save_model(model, tmp_path_factory.mktemp(name))
         return made[name]
@@ -84,3 +107,13 @@ def test_the_architecture_gives_the_same_logits_and_tokens_as_transformers(name,
     with torch.inference_mode():
         torch.testing.assert_close(loaded.model(INPUT).logits, expected, rtol=0, atol=1e-5)
         assert torch.equal(loaded.model.generate(INPUT, **options), expected_tokens)
+
+
+def test_a_model_that_is_not_a_text_generator_is_refused_in_plain_words(tmp_path):
+    config = transformers.T5Config(
+        vocab_size=103, d_model=64, d_ff=128, num_layers=2, num_heads=4, d_kv=16
+    )
+    directory = save_model(transformers.T5ForConditionalGeneration(config), tmp_path)
+
+    with pytest.raises(UnsupportedModel, match=r"t5.*decoder-only"):
+        load(str(directory), LoadOptions(**CPU))

@@ -31,6 +31,11 @@ def build_skeleton(source, dtype: torch.dtype):
                 config, attn_implementation="sdpa", dtype=dtype, trust_remote_code=False
             )
         except ValueError as error:
+            if "Unrecognized configuration class" in str(error):
+                raise UnsupportedModel(
+                    f"{config.model_type} is not a model that writes text by itself; "
+                    "compactize runs decoder-only language models"
+                ) from None
             if "attention" not in str(error).lower() and "sdpa" not in str(error).lower():
                 raise
             config = load_config(source)  # the failed attempt left sdpa in the old one

@@ -18,6 +18,11 @@ _ALIASES = (
     (".mlp.", ".block_sparse_moe."),  # mixtral
     ("lm_head.", "embed_out."),  # gpt-neox
     (".router.weight", ".router.layer.weight"),  # granite
+    # Text models with a vision tower beside them (gemma3): how google lays out the files.
+    ("model.language_model.", "language_model.model."),
+    ("lm_head.", "language_model.lm_head."),
+    ("model.vision_tower.", "vision_tower."),
+    ("model.multi_modal_projector.", "multi_modal_projector."),
 )
 
 
