@@ -3,6 +3,8 @@ from itertools import pairwise
 import pytest
 
 from compactize.memory import (
+    EXPERT_LAYER_SECONDS,
+    EXPERT_WAIT,
     GIB,
     ExpertShape,
     ModelShape,
@@ -140,6 +142,7 @@ EXPERTS = ExpertShape(count=16, matrices=((1000, 10), (500, 5)), top_k=2)
 LAYER = ModuleShape(((4000, 40),), 0, EXPERTS)
 MOE = ModelShape((LAYER,) * 8, ModuleShape((), 1000), kv_values_per_token=0)
 ATTENTION, EXPERT, LAYER_TOTAL = 8000, 3000, 8000 + 16 * 3000
+FREE = {"expert_wait": 0, "layer_seconds": 0}  # only the copies take time
 
 
 def moe_plan(budget, **options):
@@ -176,31 +179,56 @@ def test_only_the_picked_experts_move_each_token():
     chosen = moe_plan(200_000)
 
     assert chosen.moved_per_token == len(chosen.expert_offload) * 2 * EXPERT
-    assert chosen.speed(1e6) == pytest.approx(1e6 / chosen.moved_per_token)
+    assert chosen.speed(1e6, wait=0, layer=0) == pytest.approx(1e6 / chosen.moved_per_token)
 
 
 def test_a_speed_target_takes_the_least_memory_that_reaches_it():
     everything_offloaded = 8 * 2 * EXPERT  # bytes a token moves with no experts on the device
     bandwidth = 30 * everything_offloaded
 
-    slow_enough = moe_plan(10**7, target_speed=25, bandwidth=bandwidth)
-    quicker = moe_plan(10**7, target_speed=60, bandwidth=bandwidth)
+    slow_enough = moe_plan(10**7, target_speed=25, bandwidth=bandwidth, **FREE)
+    quicker = moe_plan(10**7, target_speed=60, bandwidth=bandwidth, **FREE)
     fastest = moe_plan(10**7)
 
     assert len(slow_enough.expert_offload) == 8  # nothing needs to stay
     assert len(quicker.expert_offload) == 4  # half the layers keep their experts
-    assert quicker.speed(bandwidth) >= 60
+    assert quicker.speed(bandwidth, wait=0, layer=0) >= 60
     assert slow_enough.device_bytes < quicker.device_bytes < fastest.device_bytes
 
 
 def test_a_speed_target_that_cannot_be_reached_still_gets_the_fastest_plan_that_fits():
     bandwidth = 30 * 8 * 2 * EXPERT
 
-    chosen = moe_plan(200_000, target_speed=10_000, bandwidth=bandwidth)
+    chosen = moe_plan(200_000, target_speed=10_000, bandwidth=bandwidth, **FREE)
 
     assert chosen.device_bytes <= 200_000
-    assert chosen.speed(bandwidth) < 10_000
-    assert len(chosen.expert_offload) < 8 or chosen.speed(bandwidth) == pytest.approx(30)
+    assert chosen.speed(bandwidth, wait=0, layer=0) < 10_000
+    assert len(chosen.expert_offload) < 8 or chosen.speed(
+        bandwidth, wait=0, layer=0
+    ) == pytest.approx(30)
+
+
+def test_every_layer_with_experts_in_ram_waits_each_token_even_when_copying_is_free():
+    chosen = moe_plan(10**7, force_stream=True)
+
+    assert chosen.speed(1e15, layer=0) == pytest.approx(1 / (8 * EXPERT_WAIT), rel=1e-3)
+
+
+def test_the_estimate_includes_the_time_every_layer_takes_to_compute():
+    chosen = moe_plan(10**7, force_stream=True)
+
+    seconds = 8 * EXPERT_LAYER_SECONDS + 8 * EXPERT_WAIT
+    assert chosen.speed(1e15) == pytest.approx(1 / seconds, rel=1e-3)
+
+
+def test_a_speed_target_counts_the_wait_of_every_layer_it_offloads():
+    # Room for two layers to wait, not three.
+    target = 1 / (8 * EXPERT_LAYER_SECONDS + 2.5 * EXPERT_WAIT)
+
+    chosen = moe_plan(10**7, target_speed=target, bandwidth=1e15)
+
+    assert len(chosen.expert_offload) == 2
+    assert chosen.speed(1e15) >= target
 
 
 def test_stream_always_offloads_every_expert():

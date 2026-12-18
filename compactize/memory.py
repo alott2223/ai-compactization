@@ -10,6 +10,14 @@ import re
 from dataclasses import dataclass
 
 GIB = 1024**3
+# Seconds a layer whose experts are in RAM spends every token waiting to learn which ones it
+# needs, before it can fetch them. Measured on Qwen3-30B-A3B; the copies come on top.
+EXPERT_WAIT = 1.0e-3
+# Seconds one layer takes when the model cannot be recorded as a CUDA graph, which is so
+# as soon as any layer's experts are in RAM (a graph cannot wait for the router). Measured on
+# an RTX 4090: Qwen3-30B-A3B ran its 48 layers in 66 ms (15 tok/s) with 4 layers offloaded,
+# against 39 ms (26 tok/s) as a graph with none.
+EXPERT_LAYER_SECONDS = 1.4e-3
 MIB = 1024**2
 
 #: Highest quality first; "auto" takes the first one that fits without streaming.
@@ -161,9 +169,18 @@ class Plan:
         """Bytes that cross to the device for every token, if nothing was cached."""
         return sum(self.layer_bytes[i] for i in self.streamed) + self.expert_moved
 
-    def speed(self, bandwidth: float) -> float | None:
-        """Tokens per second the copies allow at `bandwidth` bytes per second."""
-        return bandwidth / self.moved_per_token if self.moved_per_token else None
+    def speed(
+        self, bandwidth: float, wait: float = EXPERT_WAIT, layer: float = EXPERT_LAYER_SECONDS
+    ) -> float | None:
+        """Tokens per second to expect, or None when nothing but the GPU limits it.
+
+        `bandwidth` is bytes per second. Layers with experts in RAM each add `wait` seconds,
+        and then every layer adds `layer` seconds of computing.
+        """
+        seconds = self.moved_per_token / bandwidth + len(self.expert_offload) * wait
+        if self.expert_offload:
+            seconds += len(self.layer_bytes) * layer
+        return 1 / seconds if seconds else None
 
     @property
     def weight_bytes(self) -> int:
@@ -230,7 +247,7 @@ def _offload_experts(
     With one, as few do as still reach the speed (assuming the worst: nothing cached).
     """
     fixed, cache, workspace, prefetch = parts
-    slots, force, target_speed, bandwidth = options
+    slots, force, target_speed, bandwidth, wait, layer = options
     moe = [i for i, layer in enumerate(shape.layers) if layer.experts]
     each = {i: shape.layers[i].experts.each(precision, dtype_bytes) for i in moe}
     kept = {
@@ -248,17 +265,18 @@ def _offload_experts(
         return None
 
     offloaded = set(moe)
-    traffic = sum(moved.values())
-    limit = bandwidth / target_speed if target_speed and bandwidth else None
+    limit = 1 / target_speed if target_speed and bandwidth else None
+    cost = {i: moved[i] / bandwidth + wait for i in moe} if limit else {}
+    seconds = len(layer_bytes) * layer + sum(cost.values())
     if not force:
         for i in moe:
-            if limit is not None and traffic <= limit:
+            if limit is not None and seconds <= limit * (1 + 1e-9):  # rounding of the sums
                 break
             if extra[i] > spare:
                 continue
             offloaded.discard(i)
             spare -= extra[i]
-            traffic -= moved[i]
+            seconds -= cost.get(i, 0)
 
     adjusted = tuple(
         offloaded_bytes[i] if i in offloaded else layer_bytes[i] for i in range(len(layer_bytes))
@@ -293,6 +311,8 @@ def plan(
     expert_slots: int | None = None,
     target_speed: float | None = None,
     bandwidth: float | None = None,
+    expert_wait: float = EXPERT_WAIT,
+    layer_seconds: float = EXPERT_LAYER_SECONDS,
 ) -> Plan:
     """Place a model at one precision within `budget` bytes of device memory.
 
@@ -317,7 +337,7 @@ def plan(
                 dtype_bytes,
                 available,
                 (fixed, cache, workspace, prefetch),
-                (expert_slots, force_stream, target_speed, bandwidth),
+                (expert_slots, force_stream, target_speed, bandwidth, expert_wait, layer_seconds),
             )
             if wanted
             else None

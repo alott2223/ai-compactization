@@ -31,6 +31,10 @@ CASES = {
     "mistral": ("MistralConfig", {}),
     "mistral-sliding-window": ("MistralConfig", {"sliding_window": 8}),
     "qwen2": ("Qwen2Config", {}),
+    "qwen2-sliding-window": (
+        "Qwen2Config",
+        {"use_sliding_window": True, "sliding_window": 8, "max_window_layers": 1},
+    ),
     "qwen3": ("Qwen3Config", {"head_dim": 16}),
     "gemma": ("GemmaConfig", {"head_dim": 16}),
     "gemma2": ("Gemma2Config", {"head_dim": 16, "sliding_window": 8}),
@@ -73,23 +77,27 @@ INPUT = torch.tensor([[2, 10, 20, 30, 40, 50, 60, 70, 80, 90, 11, 22]])
 CPU = {"device": "cpu", "dtype": "fp32", "context": 64}
 
 
+def build(name, directory):
+    """Save the tiny random model of case `name` in `directory`."""
+    torch.manual_seed(0)
+    if callable(CASES[name]):
+        config = CASES[name]()
+    else:
+        config_name, overrides = CASES[name]
+        config = getattr(transformers, config_name)(**{**BASE, **overrides})
+    return save_model(AutoModelForCausalLM.from_config(config).eval(), directory)
+
+
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     made = {}
 
-    def build(name):
+    def make(name):
         if name not in made:
-            torch.manual_seed(0)
-            if callable(CASES[name]):
-                config = CASES[name]()
-            else:
-                config_name, overrides = CASES[name]
-                config = getattr(transformers, config_name)(**{**BASE, **overrides})
-            model = AutoModelForCausalLM.from_config(config).eval()
-            made[name] = save_model(model, tmp_path_factory.mktemp(name))
+            made[name] = build(name, tmp_path_factory.mktemp(name))
         return made[name]
 
-    return build
+    return make
 
 
 @pytest.mark.parametrize("stream", ["never", "always"])

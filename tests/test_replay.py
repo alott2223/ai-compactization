@@ -144,3 +144,29 @@ def test_replay_logs_no_deprecation_messages(llama_dir):
         logging.getLogger("transformers").removeHandler(handler)
 
     assert not [message for message in messages if "past_key_values" in message]
+
+
+WINDOWED = [
+    "gemma2",
+    "gemma3",
+    "gemma3-with-vision",
+    "cohere2",
+    "qwen2-sliding-window",
+    "mistral-sliding-window",
+]
+
+
+@pytest.mark.parametrize("name", WINDOWED)
+def test_a_model_with_a_sliding_window_is_replayed_and_writes_the_same_text(name, tmp_path_factory):
+    from test_architectures import CASES, build
+
+    directory = build(name, tmp_path_factory.mktemp(name))
+    loaded = load_tiny(directory)
+    long_reply = {"max_new_tokens": 48, "min_new_tokens": 48}  # far past the window of 8
+
+    plain = reply(loaded, False, **long_reply)
+    replayed = reply(loaded, True, **long_reply)
+
+    assert name in CASES
+    assert replayed.replayed
+    assert replayed.texts == plain.texts

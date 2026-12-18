@@ -467,7 +467,7 @@ def _estimate(args):
         f"planning for {format_size(budget)} of usable GPU memory, "
         f"{args.context} tokens of context, batch {args.batch_size}\n"
     )
-    header = ("precision", "weights", "KV cache", "on GPU", "layers", "RAM", "speed limit")
+    header = ("precision", "weights", "KV cache", "on GPU", "layers", "RAM", "est. speed")
     rows = [header]
     for precision in PRECISIONS:
         try:
